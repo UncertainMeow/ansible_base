@@ -1,0 +1,170 @@
+---
+# PROXMOX NETDATA INSTALLATION AND CLOUD CONNECTION
+# 
+# Purpose: Install Netdata monitoring agent and connect to Netdata Cloud
+# - Installs Netdata using the community script
+# - Connects to your Netdata Cloud space using claim token
+# - Configures for Proxmox-optimized monitoring
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/netdata.yml -l proxmox
+# Required variables: netdata_claim_token, netdata_claim_rooms
+
+- name: "Proxmox Netdata Installation and Cloud Connection"
+  hosts: proxmox
+  become: true
+  gather_facts: true
+  
+  vars:
+    # Community script URL
+    netdata_script_url: "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/tools/addon/netdata.sh"
+    
+    # Netdata configuration
+    netdata_config_path: "/etc/netdata/netdata.conf"
+    
+    # These should be set in your inventory group_vars/proxmox.yml or passed as extra vars
+    # netdata_claim_token: "YOUR_CLAIM_TOKEN_HERE"
+    # netdata_claim_rooms: "YOUR_CLAIM_ROOMS_HERE"
+    
+  pre_tasks:
+    - name: "Verify required Netdata variables are set"
+      fail:
+        msg: |
+          Missing required Netdata Cloud connection variables.
+          Please set:
+          - netdata_claim_token: Your claim token from Netdata Cloud
+          - netdata_claim_rooms: Your room ID from Netdata Cloud
+          
+          You can find these in Netdata Cloud → Space → Manage your Space → Nodes tab
+      when: netdata_claim_token is not defined or netdata_claim_rooms is not defined
+      tags: always
+
+    - name: "Verify we're running on Proxmox VE"
+      stat:
+        path: /etc/pve
+      register: pve_check
+      failed_when: not pve_check.stat.exists
+      tags: always
+
+  tasks:
+    - name: "Check if Netdata is already installed"
+      systemd:
+        name: netdata
+      register: netdata_service
+      ignore_errors: true
+      tags: always
+
+    - name: "Check if Netdata script has been run before"
+      stat:
+        path: /var/log/pve-netdata.log
+      register: netdata_log
+      tags: always
+
+    - name: "Display Netdata installation status"
+      debug:
+        msg: 
+          - "=== NETDATA STATUS ==="
+          - "Netdata service exists: {{ netdata_service.status is defined }}"
+          - "Netdata service state: {{ netdata_service.status.ActiveState | default('not installed') }}"
+          - "Previous installation: {{ netdata_log.stat.exists }}"
+          - "Configuration file: {{ netdata_config_path }}"
+      tags: always
+
+    - name: "Confirm Netdata installation"
+      pause:
+        prompt: |
+          
+          This will install and configure Netdata monitoring which will:
+          - Install the Netdata agent optimized for Proxmox
+          - Connect to your Netdata Cloud space
+          - Begin monitoring system metrics
+          
+          {% if netdata_service.status is defined and netdata_service.status.ActiveState == 'active' %}
+          WARNING: Netdata appears to be already running.
+          {% endif %}
+          
+          Continue? (yes/no)
+      register: confirm_netdata
+      tags: always
+
+    - name: "Download and execute Netdata installation script"
+      shell: |
+        curl -fsSL {{ netdata_script_url }} | bash
+      register: netdata_install_result
+      when: 
+        - confirm_netdata.user_input | lower == 'yes'
+      tags: install
+
+    - name: "Wait for Netdata service to be available"
+      wait_for:
+        port: 19999
+        host: localhost
+        timeout: 60
+      when: 
+        - netdata_install_result is defined
+        - netdata_install_result.rc == 0
+      tags: install
+
+    - name: "Claim Netdata node to Cloud"
+      shell: |
+        netdata-claim.sh -token={{ netdata_claim_token }} -rooms={{ netdata_claim_rooms }} -url=https://app.netdata.cloud
+      register: netdata_claim_result
+      when: 
+        - netdata_install_result is defined
+        - netdata_install_result.rc == 0
+        - netdata_claim_token is defined
+        - netdata_claim_rooms is defined
+      tags: claim
+
+    - name: "Verify Netdata is running and accessible"
+      uri:
+        url: "http://localhost:19999/api/v1/info"
+        method: GET
+        timeout: 10
+      register: netdata_api_check
+      when: 
+        - netdata_install_result is defined
+        - netdata_install_result.rc == 0
+      tags: verify
+
+    - name: "Create Netdata installation log marker"
+      copy:
+        content: |
+          Proxmox VE Netdata Installation completed via Ansible
+          Date: {{ ansible_date_time.iso8601 }}
+          Script URL: {{ netdata_script_url }}
+          Installation Status: {{ netdata_install_result.rc | default('skipped') }}
+          Claim Status: {{ netdata_claim_result.rc | default('skipped') }}
+          API Check: {{ 'SUCCESS' if netdata_api_check is defined and netdata_api_check.status == 200 else 'FAILED' }}
+          Claim Token: {{ netdata_claim_token[:20] }}...
+          Claim Rooms: {{ netdata_claim_rooms }}
+        dest: /var/log/pve-netdata.log
+        mode: '0644'
+      when: 
+        - netdata_install_result is defined
+        - netdata_install_result.rc == 0
+      tags: install
+
+    - name: "Display Netdata installation results"
+      debug:
+        msg:
+          - "=== NETDATA INSTALLATION RESULTS ==="
+          - "Installation: {{ 'SUCCESS' if netdata_install_result is defined and netdata_install_result.rc == 0 else 'SKIPPED' }}"
+          - "Cloud claiming: {{ 'SUCCESS' if netdata_claim_result is defined and netdata_claim_result.rc == 0 else 'FAILED/SKIPPED' }}"
+          - "API accessibility: {{ 'SUCCESS' if netdata_api_check is defined and netdata_api_check.status == 200 else 'FAILED' }}"
+          - "{% if netdata_api_check is defined and netdata_api_check.status == 200 %}Netdata is running on http://{{ ansible_default_ipv4.address }}:19999{% endif %}"
+          - "Check your Netdata Cloud space for the new node"
+      tags: always
+
+  post_tasks:
+    - name: "Provide next steps"
+      debug:
+        msg:
+          - "=== NEXT STEPS ==="
+          - "1. Check Netdata Cloud → Metrics tab for your new node"
+          - "2. Local access: http://{{ ansible_default_ipv4.address }}:19999"
+          - "3. Configuration file: {{ netdata_config_path }}"
+          - "4. Service management: systemctl status/start/stop/restart netdata"
+      when: 
+        - netdata_install_result is defined
+        - netdata_install_result.rc == 0
+      tags: always

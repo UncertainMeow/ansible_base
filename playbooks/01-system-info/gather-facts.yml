@@ -1,0 +1,148 @@
+---
+# SYSTEM INFO GATHERING PLAYBOOK
+# 
+# Purpose: Collect and display basic system information from your servers
+# This is a great "first playbook" to:
+# 1. Test your Ansible setup and connectivity
+# 2. Learn basic playbook structure 
+# 3. Gather useful info about your homelab servers
+#
+# Usage Examples:
+#   Test one server:    ansible-playbook playbooks/01-system-info/gather-facts.yml -l pve01
+#   Test all servers:   ansible-playbook playbooks/01-system-info/gather-facts.yml
+#   Test server group:  ansible-playbook playbooks/01-system-info/gather-facts.yml -l debian
+#   Verbose output:     ansible-playbook -v playbooks/01-system-info/gather-facts.yml
+
+- name: "Gather System Information"
+  hosts: all
+  gather_facts: true  # This collects system information automatically
+  become: false       # We don't need sudo for basic info gathering
+  
+  vars:
+    # Control what information to display
+    show_basic_info: true
+    show_hardware_info: true
+    show_network_info: true
+    show_storage_info: true
+    show_security_info: true
+    
+  tasks:
+    # === CONNECTION TEST ===
+    - name: "Test connectivity to remote hosts"
+      ping:
+      tags: 
+        - connectivity
+        - always
+
+    # === BASIC SYSTEM INFORMATION ===
+    - name: "Display basic system information"
+      debug:
+        msg:
+          - "=== BASIC SYSTEM INFO ==="
+          - "Hostname: {{ ansible_hostname }}"
+          - "FQDN: {{ ansible_fqdn }}"
+          - "Operating System: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Kernel: {{ ansible_kernel }}"
+          - "Architecture: {{ ansible_architecture }}"
+          - "Python Version: {{ ansible_python_version }}"
+          - "Uptime: {{ ansible_uptime_seconds | int | int // 3600 }}h {{ (ansible_uptime_seconds | int | int % 3600) // 60 }}m"
+          - "System Date/Time: {{ ansible_date_time.iso8601 }}"
+          - "Timezone: {{ ansible_date_time.tz }}"
+      when: show_basic_info | default(true)
+      tags: basic
+
+    # === HARDWARE INFORMATION ===
+    - name: "Display hardware information"
+      debug:
+        msg:
+          - "=== HARDWARE INFO ==="
+          - "CPU Cores: {{ ansible_processor_vcpus }}"
+          - "CPU Model: {{ ansible_processor[2] | default('Unknown') }}"
+          - "Total RAM: {{ (ansible_memtotal_mb / 1024) | round(1) }} GB"
+          - "Available RAM: {{ (ansible_memfree_mb / 1024) | round(1) }} GB"
+          - "Used RAM: {{ ((ansible_memtotal_mb - ansible_memfree_mb) / 1024) | round(1) }} GB"
+          - "Virtualization: {{ ansible_virtualization_type | default('Physical/Unknown') }}"
+          - "Virtualization Role: {{ ansible_virtualization_role | default('N/A') }}"
+      when: show_hardware_info | default(true)
+      tags: hardware
+
+    # === NETWORK INFORMATION ===
+    - name: "Display network information"
+      debug:
+        msg:
+          - "=== NETWORK INFO ==="
+          - "Primary IP: {{ ansible_default_ipv4.address | default('Not configured') }}"
+          - "Default Gateway: {{ ansible_default_ipv4.gateway | default('Not configured') }}"
+          - "DNS Servers: {{ ansible_dns.nameservers | join(', ') | default('Not configured') }}"
+          - "Network Interfaces: {{ ansible_interfaces | join(', ') }}"
+      when: show_network_info | default(true)
+      tags: network
+
+    # === STORAGE INFORMATION ===
+    - name: "Display storage information"
+      debug:
+        msg:
+          - "=== STORAGE INFO ==="
+          - "Root filesystem: {{ item.mount }} ({{ item.fstype }}) - {{ (item.size_total / 1024 / 1024 / 1024) | round(1) }}GB total, {{ (item.size_available / 1024 / 1024 / 1024) | round(1) }}GB free"
+      loop: "{{ ansible_mounts }}"
+      when: 
+        - show_storage_info | default(true)
+        - item.mount in ['/']  # Only show root filesystem by default
+      tags: storage
+
+    # === SECURITY INFORMATION ===
+    - name: "Check basic security settings"
+      debug:
+        msg:
+          - "=== SECURITY INFO ==="
+          - "SELinux Status: {{ ansible_selinux.status | default('Not present') }}"
+          - "Firewall Service: {{ 'Active' if ansible_facts.services['ufw.service'].state is defined and ansible_facts.services['ufw.service'].state == 'running' else 'Inactive/Not found' }}"
+          - "SSH Service: {{ 'Active' if ansible_facts.services['ssh.service'].state is defined and ansible_facts.services['ssh.service'].state == 'running' else 'Check manually' }}"
+      when: show_security_info | default(true)
+      tags: security
+
+    # === PACKAGE MANAGEMENT INFO ===
+    - name: "Detect package manager"
+      debug:
+        msg:
+          - "=== PACKAGE MANAGER ==="
+          - "Package Manager: {{ 'apt (Debian/Ubuntu)' if ansible_pkg_mgr == 'apt' else 'yum (RHEL/CentOS)' if ansible_pkg_mgr == 'yum' else 'dnf (Fedora)' if ansible_pkg_mgr == 'dnf' else ansible_pkg_mgr }}"
+      tags: packages
+
+    # === SERVICE INFORMATION ===
+    - name: "Check common services status"
+      debug:
+        msg:
+          - "=== KEY SERVICES STATUS ==="
+          - "SSH: {{ ansible_facts.services['ssh.service'].state | default(ansible_facts.services['sshd.service'].state | default('Unknown')) }}"
+          - "Cron: {{ ansible_facts.services['cron.service'].state | default(ansible_facts.services['crond.service'].state | default('Unknown')) }}"
+          - "Docker: {{ ansible_facts.services['docker.service'].state | default('Not installed') }}"
+      tags: services
+
+    # === SUMMARY REPORT ===
+    - name: "Generate summary report"
+      debug:
+        msg:
+          - "========================================"
+          - "SYSTEM SUMMARY FOR {{ ansible_hostname }}"
+          - "========================================"
+          - "OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "IP: {{ ansible_default_ipv4.address | default('Not configured') }}"
+          - "CPU: {{ ansible_processor_vcpus }} cores"
+          - "RAM: {{ (ansible_memtotal_mb / 1024) | round(1) }}GB ({{ (ansible_memfree_mb / 1024) | round(1) }}GB free)"
+          - "Uptime: {{ ansible_uptime_seconds | int | int // 86400 }} days, {{ (ansible_uptime_seconds | int | int % 86400) // 3600 }} hours"
+          - "Package Manager: {{ ansible_pkg_mgr }}"
+          - "========================================"
+      tags: 
+        - summary
+        - always
+
+  # Post-task reporting
+  post_tasks:
+    - name: "Fact gathering complete"
+      debug:
+        msg: 
+          - "✅ Fact gathering completed successfully for {{ ansible_hostname }}"
+          - "📊 Use the gathered information to understand your server configuration"
+          - "🔧 Next steps: Try the package management playbooks in ../02-package-management/"
+      tags: always

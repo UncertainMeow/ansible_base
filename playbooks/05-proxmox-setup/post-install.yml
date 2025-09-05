@@ -1,0 +1,97 @@
+---
+# PROXMOX POST-INSTALL SETUP
+# 
+# Purpose: Run the community post-install script to:
+# - Fix package sources (remove enterprise repos for community use)
+# - Update all packages
+# - Remove subscription nag dialog
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/post-install.yml -l proxmox
+
+- name: "Proxmox Post-Install Setup"
+  hosts: proxmox
+  become: true
+  gather_facts: true
+  
+  vars:
+    # Community script URL
+    post_install_script_url: "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/tools/pve/post-pve-install.sh"
+    
+  tasks:
+    - name: "Verify we're running on Proxmox VE"
+      stat:
+        path: /etc/pve
+      register: pve_check
+      failed_when: not pve_check.stat.exists
+      tags: always
+
+    - name: "Check if post-install has been run before"
+      stat:
+        path: /var/log/pve-post-install.log
+      register: post_install_log
+      tags: always
+
+    - name: "Display post-install status"
+      debug:
+        msg: 
+          - "=== PROXMOX POST-INSTALL STATUS ==="
+          - "Proxmox VE detected: {{ pve_check.stat.exists }}"
+          - "Previous post-install run: {{ post_install_log.stat.exists }}"
+          - "{% if post_install_log.stat.exists %}Last run: {{ post_install_log.stat.mtime | int | to_datetime }}{% endif %}"
+      tags: always
+
+    - name: "Confirm post-install execution"
+      pause:
+        prompt: |
+          
+          This will run the community post-install script which will:
+          - Correct package sources (disable enterprise repos)
+          - Update all packages  
+          - Remove subscription nag dialog
+          
+          {% if post_install_log.stat.exists %}
+          WARNING: Post-install appears to have been run before on {{ post_install_log.stat.mtime | int | to_datetime }}.
+          {% endif %}
+          
+          Continue? (yes/no)
+      register: confirm_post_install
+      when: not post_install_log.stat.exists or ansible_check_mode
+      tags: always
+
+    - name: "Download and execute post-install script"
+      shell: |
+        curl -fsSL {{ post_install_script_url }} | bash
+      register: post_install_result
+      when: 
+        - confirm_post_install is not skipped
+        - confirm_post_install.user_input | lower == 'yes'
+      tags: post_install
+
+    - name: "Create post-install log marker"
+      copy:
+        content: |
+          Proxmox VE Post-Install Script executed via Ansible
+          Date: {{ ansible_date_time.iso8601 }}
+          Script URL: {{ post_install_script_url }}
+          Status: {{ post_install_result.rc | default('skipped') }}
+        dest: /var/log/pve-post-install.log
+        mode: '0644'
+      when: 
+        - post_install_result is defined
+        - post_install_result.rc == 0
+      tags: post_install
+
+    - name: "Display post-install results"
+      debug:
+        msg:
+          - "=== POST-INSTALL RESULTS ==="
+          - "Script execution: {{ 'SUCCESS' if post_install_result is defined and post_install_result.rc == 0 else 'SKIPPED' }}"
+          - "{% if post_install_result is defined and post_install_result.rc == 0 %}Package sources corrected and updated{% endif %}"
+          - "Next steps: Consider running microcode.yml for CPU microcode updates"
+      tags: always
+
+  handlers:
+    - name: "Reboot if required"
+      reboot:
+        reboot_timeout: 300
+      when: post_install_result is defined and 'reboot' in post_install_result.stdout | lower

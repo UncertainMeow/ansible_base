@@ -1,0 +1,309 @@
+---
+# PROXMOX IOMMU/PCI PASSTHROUGH SETUP
+# 
+# Purpose: Enable IOMMU and configure PCI passthrough for VMs
+# - Automatically detects boot manager (GRUB vs systemd-boot)
+# - Detects processor vendor (Intel vs AMD) for correct parameters
+# - Configures VFIO modules for PCI device passthrough
+# - Includes NVIDIA-specific optimizations if requested
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/iommu-pci-passthrough.yml -l proxmox
+
+- name: "Proxmox IOMMU/PCI Passthrough Setup"
+  hosts: proxmox
+  become: true
+  gather_facts: true
+  
+  vars:
+    # NVIDIA GPU optimization (set to true if you plan to pass through NVIDIA GPUs)
+    enable_nvidia_optimizations: true
+    
+  tasks:
+    - name: "Verify we're running on Proxmox VE"
+      stat:
+        path: /etc/pve
+      register: pve_check
+      failed_when: not pve_check.stat.exists
+      tags: always
+
+    # === DETECTION PHASE ===
+    - name: "Check current IOMMU status"
+      shell: |
+        dmesg | grep -i iommu | head -5 || echo "No IOMMU messages found"
+      register: current_iommu_status
+      tags: always
+
+    - name: "Detect processor vendor"
+      set_fact:
+        processor_vendor: "{{ 'intel' if 'Intel' in ansible_processor[2] else 'amd' if 'AMD' in ansible_processor[2] else 'unknown' }}"
+      tags: always
+
+    - name: "Check boot manager type"
+      shell: |
+        if efibootmgr -v >/dev/null 2>&1; then
+          if efibootmgr -v | grep -i systemd; then
+            echo "systemd-boot"
+          else
+            echo "grub-efi"
+          fi
+        else
+          echo "grub-legacy"
+        fi
+      register: boot_manager_check
+      tags: always
+
+    - name: "Set boot manager fact"
+      set_fact:
+        boot_manager: "{{ boot_manager_check.stdout }}"
+      tags: always
+
+    - name: "Check for existing IOMMU configuration"
+      shell: |
+        case "{{ boot_manager }}" in
+          "grub-legacy"|"grub-efi")
+            grep -E "(intel_iommu|amd_iommu|iommu=pt)" /etc/default/grub || echo "not configured"
+            ;;
+          "systemd-boot")
+            cat /etc/kernel/cmdline 2>/dev/null | grep -E "(intel_iommu|amd_iommu|iommu=pt)" || echo "not configured"
+            ;;
+          *)
+            echo "unknown boot manager"
+            ;;
+        esac
+      register: existing_iommu_config
+      tags: always
+
+    - name: "Check VFIO modules"
+      shell: |
+        lsmod | grep vfio || echo "vfio modules not loaded"
+      register: vfio_modules_check
+      tags: always
+
+    - name: "Display IOMMU detection results"
+      debug:
+        msg: 
+          - "=== IOMMU/PCI PASSTHROUGH DETECTION ==="
+          - "Processor: {{ ansible_processor[2] }}"
+          - "Processor vendor: {{ processor_vendor }}"
+          - "Boot manager: {{ boot_manager }}"
+          - "Current IOMMU status: {{ 'ENABLED' if 'IOMMU enabled' in current_iommu_status.stdout else 'DISABLED/NOT DETECTED' }}"
+          - "Existing configuration: {{ existing_iommu_config.stdout }}"
+          - "VFIO modules: {{ 'LOADED' if 'vfio' in vfio_modules_check.stdout else 'NOT LOADED' }}"
+      tags: always
+
+    # === CONFIGURATION CONFIRMATION ===
+    - name: "Fail if processor vendor is unknown"
+      fail:
+        msg: |
+          Unable to detect processor vendor for IOMMU configuration.
+          Detected processor: {{ ansible_processor[2] }}
+          Please configure IOMMU manually or update this playbook.
+      when: processor_vendor == 'unknown'
+      tags: always
+
+    - name: "Confirm IOMMU configuration"
+      pause:
+        prompt: |
+          
+          This will configure IOMMU/PCI passthrough with the following settings:
+          - Processor: {{ processor_vendor | upper }}
+          - Boot manager: {{ boot_manager }}
+          - IOMMU parameters: {{ 'intel_iommu=on' if processor_vendor == 'intel' else 'amd_iommu=on' }} iommu=pt
+          - VFIO modules will be enabled
+          {% if enable_nvidia_optimizations %}
+          - NVIDIA GPU optimizations will be applied
+          {% endif %}
+          
+          {% if 'ENABLED' in current_iommu_status.stdout %}
+          Note: IOMMU appears to already be enabled.
+          {% endif %}
+          
+          WARNING: This requires a reboot to take effect.
+          
+          Continue? (yes/no)
+      register: confirm_iommu
+      tags: always
+
+    # === GRUB CONFIGURATION ===
+    - name: "Backup GRUB configuration"
+      copy:
+        src: /etc/default/grub
+        dest: "/etc/default/grub.backup.{{ ansible_date_time.epoch }}"
+        remote_src: true
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - boot_manager in ['grub-legacy', 'grub-efi']
+      tags: grub
+
+    - name: "Configure GRUB for IOMMU"
+      lineinfile:
+        path: /etc/default/grub
+        regexp: '^GRUB_CMDLINE_LINUX_DEFAULT='
+        line: 'GRUB_CMDLINE_LINUX_DEFAULT="quiet {{ "intel_iommu=on" if processor_vendor == "intel" else "amd_iommu=on" }} iommu=pt"'
+        backup: true
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - boot_manager in ['grub-legacy', 'grub-efi']
+      register: grub_updated
+      tags: grub
+
+    - name: "Update GRUB configuration"
+      command: update-grub
+      when: 
+        - grub_updated is defined
+        - grub_updated.changed
+      tags: grub
+
+    # === SYSTEMD-BOOT CONFIGURATION ===
+    - name: "Backup kernel cmdline for systemd-boot"
+      copy:
+        src: /etc/kernel/cmdline
+        dest: "/etc/kernel/cmdline.backup.{{ ansible_date_time.epoch }}"
+        remote_src: true
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - boot_manager == 'systemd-boot'
+      tags: systemd-boot
+
+    - name: "Read current kernel cmdline"
+      slurp:
+        src: /etc/kernel/cmdline
+      register: current_cmdline
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - boot_manager == 'systemd-boot'
+      tags: systemd-boot
+
+    - name: "Configure systemd-boot for IOMMU"
+      copy:
+        content: "{{ (current_cmdline.content | b64decode | trim) }} {{ 'intel_iommu=on' if processor_vendor == 'intel' else 'amd_iommu=on' }} iommu=pt"
+        dest: /etc/kernel/cmdline
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - boot_manager == 'systemd-boot'
+        - ('intel_iommu=on' not in (current_cmdline.content | b64decode) if processor_vendor == 'intel' else 'amd_iommu=on' not in (current_cmdline.content | b64decode))
+      register: cmdline_updated
+      tags: systemd-boot
+
+    - name: "Refresh systemd-boot configuration"
+      command: pve-efiboot-tool refresh
+      when: 
+        - cmdline_updated is defined
+        - cmdline_updated.changed
+      tags: systemd-boot
+
+    # === VFIO MODULES CONFIGURATION ===
+    - name: "Backup modules configuration"
+      copy:
+        src: /etc/modules
+        dest: "/etc/modules.backup.{{ ansible_date_time.epoch }}"
+        remote_src: true
+      when: confirm_iommu.user_input | lower == 'yes'
+      tags: vfio
+
+    - name: "Configure VFIO modules"
+      lineinfile:
+        path: /etc/modules
+        line: "{{ item }}"
+        create: true
+      loop:
+        - "vfio"
+        - "vfio_iommu_type1"
+        - "vfio_pci"
+        - "vfio_virqfd"
+      when: confirm_iommu.user_input | lower == 'yes'
+      register: vfio_modules_updated
+      tags: vfio
+
+    # === NVIDIA OPTIMIZATIONS ===
+    - name: "Apply NVIDIA GPU optimizations"
+      copy:
+        content: "options kvm ignore_msrs=1 report_ignored_msrs=0"
+        dest: /etc/modprobe.d/kvm.conf
+        mode: '0644'
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - enable_nvidia_optimizations | bool
+      register: nvidia_optimizations
+      tags: nvidia
+
+    # === UPDATE INITRAMFS ===
+    - name: "Update initramfs"
+      command: update-initramfs -u -k all
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - vfio_modules_updated is defined
+      register: initramfs_updated
+      tags: initramfs
+
+    # === LOGGING AND RESULTS ===
+    - name: "Create IOMMU configuration log"
+      copy:
+        content: |
+          Proxmox VE IOMMU/PCI Passthrough Configuration via Ansible
+          Date: {{ ansible_date_time.iso8601 }}
+          Processor: {{ ansible_processor[2] }}
+          Processor vendor: {{ processor_vendor }}
+          Boot manager: {{ boot_manager }}
+          
+          Configuration applied:
+          - IOMMU parameters: {{ 'intel_iommu=on' if processor_vendor == 'intel' else 'amd_iommu=on' }} iommu=pt
+          - VFIO modules configured: {{ vfio_modules_updated.changed | default(false) }}
+          - NVIDIA optimizations: {{ nvidia_optimizations.changed | default(false) }}
+          - Initramfs updated: {{ initramfs_updated.changed | default(false) }}
+          
+          Boot configuration:
+          {% if boot_manager in ['grub-legacy', 'grub-efi'] %}
+          - GRUB updated: {{ grub_updated.changed | default(false) }}
+          {% elif boot_manager == 'systemd-boot' %}
+          - Kernel cmdline updated: {{ cmdline_updated.changed | default(false) }}
+          {% endif %}
+        dest: /var/log/pve-iommu-config.log
+        mode: '0644'
+      when: confirm_iommu.user_input | lower == 'yes'
+      tags: logging
+
+    - name: "Display IOMMU configuration results"
+      debug:
+        msg:
+          - "=== IOMMU CONFIGURATION RESULTS ==="
+          - "Configuration: {{ 'APPLIED' if confirm_iommu.user_input | lower == 'yes' else 'SKIPPED' }}"
+          - "Processor vendor: {{ processor_vendor | upper }}"
+          - "Boot manager: {{ boot_manager }}"
+          - "VFIO modules: {{ 'CONFIGURED' if vfio_modules_updated is defined and vfio_modules_updated.changed else 'UNCHANGED' }}"
+          - "{% if enable_nvidia_optimizations %}NVIDIA optimizations: {{ 'APPLIED' if nvidia_optimizations is defined and nvidia_optimizations.changed else 'UNCHANGED' }}{% endif %}"
+          - "Initramfs: {{ 'UPDATED' if initramfs_updated is defined and initramfs_updated.changed else 'UNCHANGED' }}"
+          - ""
+          - "IMPORTANT: Reboot required for changes to take effect!"
+      tags: always
+
+    # === REBOOT CONFIRMATION ===
+    - name: "Prompt for reboot"
+      pause:
+        prompt: |
+          
+          IOMMU/PCI passthrough configuration completed.
+          
+          A REBOOT IS REQUIRED for the changes to take effect.
+          After reboot, you can verify IOMMU is working with:
+          
+          dmesg | grep -E "(DMAR|IOMMU|AMD-Vi)"
+          
+          Reboot now? (yes/no)
+      register: confirm_reboot
+      when: 
+        - confirm_iommu.user_input | lower == 'yes'
+        - (grub_updated is defined and grub_updated.changed) or 
+          (cmdline_updated is defined and cmdline_updated.changed) or
+          (vfio_modules_updated is defined and vfio_modules_updated.changed)
+      tags: always
+
+  handlers:
+    - name: "Reboot system for IOMMU"
+      reboot:
+        reboot_timeout: 300
+        pre_reboot_delay: 10
+        post_reboot_delay: 30
+      when: 
+        - confirm_reboot is defined
+        - confirm_reboot.user_input | lower == 'yes'

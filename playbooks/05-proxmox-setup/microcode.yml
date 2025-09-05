@@ -1,0 +1,129 @@
+---
+# PROXMOX PROCESSOR MICROCODE SETUP
+# 
+# Purpose: Install processor microcode updates using the community script
+# - Installs Intel or AMD microcode based on detected processor
+# - Improves system stability and security
+# - Updates initramfs and may require reboot
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/microcode.yml -l proxmox
+
+- name: "Proxmox Processor Microcode Setup"
+  hosts: proxmox
+  become: true
+  gather_facts: true
+  
+  vars:
+    # Community script URL
+    microcode_script_url: "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/tools/pve/microcode.sh"
+    
+  tasks:
+    - name: "Verify we're running on Proxmox VE"
+      stat:
+        path: /etc/pve
+      register: pve_check
+      failed_when: not pve_check.stat.exists
+      tags: always
+
+    - name: "Detect processor vendor"
+      set_fact:
+        processor_vendor: "{{ 'Intel' if 'Intel' in ansible_processor[2] else 'AMD' if 'AMD' in ansible_processor[2] else 'Unknown' }}"
+      tags: always
+
+    - name: "Check for existing microcode packages"
+      package_facts:
+        manager: auto
+      tags: always
+
+    - name: "Display processor and microcode status"
+      debug:
+        msg: 
+          - "=== PROCESSOR MICROCODE STATUS ==="
+          - "Processor: {{ ansible_processor[2] }}"
+          - "Vendor: {{ processor_vendor }}"
+          - "Intel microcode installed: {{ 'intel-microcode' in ansible_facts.packages }}"
+          - "AMD microcode installed: {{ 'amd64-microcode' in ansible_facts.packages }}"
+      tags: always
+
+    - name: "Check if microcode script has been run before"
+      stat:
+        path: /var/log/pve-microcode.log
+      register: microcode_log
+      tags: always
+
+    - name: "Confirm microcode installation"
+      pause:
+        prompt: |
+          
+          This will install {{ processor_vendor }} processor microcode which:
+          - Improves system stability and security
+          - Updates processor microcode for bug fixes
+          - May require a reboot to take effect
+          
+          {% if microcode_log.stat.exists %}
+          Note: Microcode script was previously run on {{ microcode_log.stat.mtime | int | to_datetime }}.
+          {% endif %}
+          
+          Continue? (yes/no)
+      register: confirm_microcode
+      when: processor_vendor != 'Unknown'
+      tags: always
+
+    - name: "Download and execute microcode script"
+      shell: |
+        curl -fsSL {{ microcode_script_url }} | bash
+      register: microcode_result
+      when: 
+        - processor_vendor != 'Unknown'
+        - confirm_microcode is defined
+        - confirm_microcode.user_input | lower == 'yes'
+      tags: microcode
+
+    - name: "Create microcode log marker"
+      copy:
+        content: |
+          Proxmox VE Microcode Script executed via Ansible
+          Date: {{ ansible_date_time.iso8601 }}
+          Processor: {{ ansible_processor[2] }}
+          Vendor: {{ processor_vendor }}
+          Script URL: {{ microcode_script_url }}
+          Status: {{ microcode_result.rc | default('skipped') }}
+        dest: /var/log/pve-microcode.log
+        mode: '0644'
+      when: 
+        - microcode_result is defined
+        - microcode_result.rc == 0
+      tags: microcode
+
+    - name: "Display microcode results"
+      debug:
+        msg:
+          - "=== MICROCODE INSTALLATION RESULTS ==="
+          - "Processor vendor: {{ processor_vendor }}"
+          - "Installation: {{ 'SUCCESS' if microcode_result is defined and microcode_result.rc == 0 else 'SKIPPED' }}"
+          - "{% if microcode_result is defined and microcode_result.rc == 0 %}Microcode package installed and configured{% endif %}"
+          - "{% if processor_vendor == 'Unknown' %}WARNING: Unknown processor vendor, microcode installation skipped{% endif %}"
+          - "Note: Reboot recommended to activate new microcode"
+      tags: always
+
+    - name: "Prompt for reboot"
+      pause:
+        prompt: |
+          
+          Microcode installation completed successfully.
+          A reboot is recommended to activate the new microcode.
+          
+          Reboot now? (yes/no)
+      register: confirm_reboot
+      when: 
+        - microcode_result is defined
+        - microcode_result.rc == 0
+      tags: always
+
+  handlers:
+    - name: "Reboot system"
+      reboot:
+        reboot_timeout: 300
+      when: 
+        - confirm_reboot is defined
+        - confirm_reboot.user_input | lower == 'yes'

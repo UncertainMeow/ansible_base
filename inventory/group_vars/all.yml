@@ -1,0 +1,98 @@
+---
+# Variables applied to ALL hosts in the inventory
+# These are the most general settings that every server should have
+
+# === BASIC SYSTEM SETTINGS ===
+system_timezone: "America/New_York"  # Change to your timezone
+ntp_servers:
+  - "pool.ntp.org"
+  - "time.nist.gov"
+
+# === USER MANAGEMENT ===
+# Your main user account that should exist on all systems
+admin_user: 
+  name: kellen  # Change this to your username
+  groups:
+    - sudo
+    - docker  # Will be created if it doesn't exist
+  shell: /bin/bash
+  create_home: true
+
+# SSH public key for the admin user (reads from your local ~/.ssh/id_rsa.pub)
+admin_ssh_key: "{{ lookup('file', '~/.ssh/id_rsa.pub') }}"
+
+# === SECURITY SETTINGS ===
+# SSH hardening defaults
+ssh_config:
+  port: 22  # Change this if you use a different SSH port
+  permit_root_login: "no"
+  password_authentication: "no"
+  pubkey_authentication: "yes"
+  challenge_response_authentication: "no"
+  max_auth_tries: 3
+  client_alive_interval: 300
+  client_alive_count_max: 2
+
+# === PACKAGE MANAGEMENT ===
+# Packages to install on every system (OS-specific lists in OS group_vars)
+essential_packages:
+  - curl
+  - wget
+  - vim
+  - htop
+  - tree
+  - git
+  - unzip
+  - rsync
+  - screen
+  - tmux
+
+# === MONITORING & LOGGING ===
+# Basic monitoring setup
+enable_fail2ban: true
+enable_ufw: true  # Simple firewall
+
+# Log rotation settings
+log_retention_days: 30
+
+# === DOCKER DEFAULTS ===
+# These will be used by docker-related playbooks
+docker_version: "latest"  # Use "20.10.21" for specific version
+docker_compose_version: "2.24.0"
+docker_users:
+  - "{{ admin_user.name }}"
+
+# === BACKUP SETTINGS ===
+backup_retention_days: 7
+backup_path: /opt/backups
+
+# === NETWORK SETTINGS ===
+# DNS servers (will be used if configuring static IPs)
+dns_servers:
+  - 1.1.1.1
+  - 8.8.8.8
+  - 192.168.1.1  # Your router's IP - change this
+
+# === MAINTENANCE WINDOWS ===
+# When automated maintenance can run
+maintenance_window:
+  start: "02:00"
+  end: "04:00"
+  timezone: "{{ system_timezone }}"
+
+# === ANSIBLE BEHAVIOR ===
+# How long to wait for systems to come back after reboot
+reboot_timeout: 300
+
+# Gathering facts can be slow - disable if not needed for simple playbooks
+gather_facts: true
+
+# === HOMELAB SPECIFIC ===
+# Your homelab's domain (if you have internal DNS)
+homelab_domain: "homelab.local"  # Change this or set to ""
+
+# Default VLAN for new VMs (Proxmox)
+default_vlan: 100
+
+# Container registry (if you run your own)
+# container_registry: "registry.homelab.local:5000"

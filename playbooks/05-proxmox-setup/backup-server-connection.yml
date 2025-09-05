@@ -1,0 +1,256 @@
+---
+# PROXMOX BACKUP SERVER CONNECTION
+# 
+# Purpose: Connect Proxmox VE node to Proxmox Backup Server
+# - Configures backup storage connection
+# - Sets up authentication with backup server
+# - Tests connectivity and permissions
+# - Optionally creates initial backup job
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/backup-server-connection.yml -l proxmox
+# Required variables: pbs_server, pbs_username, pbs_password (or pbs_api_token)
+
+- name: "Proxmox Backup Server Connection Setup"
+  hosts: proxmox
+  become: true
+  gather_facts: true
+  
+  vars:
+    # Proxmox Backup Server configuration
+    # These should be set in your inventory group_vars/proxmox.yml or passed as extra vars
+    # pbs_server: "pbs.homelab.local"  # or IP address
+    # pbs_port: 8007                   # default PBS port
+    # pbs_username: "backup@pbs"       # PBS user account
+    # pbs_password: "your-password"    # or use API token instead
+    # pbs_datastore: "datastore1"      # target datastore name
+    # pbs_fingerprint: "xx:xx:..."     # optional: PBS SSL fingerprint
+    
+    # Storage configuration
+    pbs_storage_id: "pbs-backup"       # ID for the storage in Proxmox
+    pbs_port: 8007                     # Default PBS port
+    pbs_datastore: "datastore1"        # Default datastore name
+    
+    # Backup job settings (optional)
+    create_backup_job: false           # Set to true to create an initial backup job
+    backup_job_schedule: "daily"       # daily, weekly, monthly
+    backup_job_time: "02:00"          # Time to run backup
+    
+  pre_tasks:
+    - name: "Verify required PBS variables are set"
+      fail:
+        msg: |
+          Missing required Proxmox Backup Server variables.
+          Please set in inventory or pass as extra vars:
+          - pbs_server: Your PBS hostname or IP address
+          - pbs_username: PBS user account (e.g., 'backup@pbs')
+          - pbs_password: Password for PBS user account
+          
+          Optional variables:
+          - pbs_datastore: Target datastore (default: datastore1)
+          - pbs_fingerprint: SSL certificate fingerprint
+      when: >
+        pbs_server is not defined or 
+        pbs_username is not defined or 
+        pbs_password is not defined
+      tags: always
+
+    - name: "Verify we're running on Proxmox VE"
+      stat:
+        path: /etc/pve
+      register: pve_check
+      failed_when: not pve_check.stat.exists
+      tags: always
+
+  tasks:
+    - name: "Test PBS server connectivity"
+      uri:
+        url: "https://{{ pbs_server }}:{{ pbs_port }}/api2/json/version"
+        method: GET
+        validate_certs: false  # Common in homelab setups
+        timeout: 10
+      register: pbs_connectivity_test
+      ignore_errors: true
+      tags: always
+
+    - name: "Display PBS connectivity status"
+      debug:
+        msg: 
+          - "=== PROXMOX BACKUP SERVER STATUS ==="
+          - "PBS Server: {{ pbs_server }}:{{ pbs_port }}"
+          - "Connectivity: {{ 'SUCCESS' if pbs_connectivity_test.status == 200 else 'FAILED' }}"
+          - "PBS Version: {{ pbs_connectivity_test.json.data.version | default('Unknown') }}"
+          - "Target datastore: {{ pbs_datastore }}"
+          - "Storage ID: {{ pbs_storage_id }}"
+      tags: always
+
+    - name: "Fail if PBS server is unreachable"
+      fail:
+        msg: |
+          Cannot connect to Proxmox Backup Server at {{ pbs_server }}:{{ pbs_port }}
+          
+          Please verify:
+          - PBS server is running and accessible
+          - Network connectivity from Proxmox node
+          - Firewall allows connection on port {{ pbs_port }}
+          - SSL certificate is valid or validate_certs is disabled
+      when: pbs_connectivity_test.status != 200
+      tags: always
+
+    - name: "Check if PBS storage already exists"
+      shell: |
+        pvesm status | grep {{ pbs_storage_id }} || true
+      register: existing_pbs_storage
+      tags: always
+
+    - name: "Display existing storage status"
+      debug:
+        msg:
+          - "PBS storage '{{ pbs_storage_id }}' already configured: {{ 'YES' if pbs_storage_id in existing_pbs_storage.stdout else 'NO' }}"
+      tags: always
+
+    - name: "Confirm PBS storage configuration"
+      pause:
+        prompt: |
+          
+          This will configure Proxmox Backup Server storage:
+          - PBS Server: {{ pbs_server }}:{{ pbs_port }}
+          - Username: {{ pbs_username }}
+          - Datastore: {{ pbs_datastore }}
+          - Storage ID: {{ pbs_storage_id }}
+          
+          {% if pbs_storage_id in existing_pbs_storage.stdout %}
+          WARNING: Storage '{{ pbs_storage_id }}' already exists and will be reconfigured.
+          {% endif %}
+          
+          Continue? (yes/no)
+      register: confirm_pbs_config
+      tags: always
+
+    - name: "Remove existing PBS storage configuration"
+      shell: |
+        pvesm remove {{ pbs_storage_id }}
+      when: 
+        - confirm_pbs_config.user_input | lower == 'yes'
+        - pbs_storage_id in existing_pbs_storage.stdout
+      ignore_errors: true
+      tags: configure
+
+    - name: "Add PBS storage to Proxmox configuration"
+      shell: |
+        pvesm add pbs {{ pbs_storage_id }} \
+          --server {{ pbs_server }} \
+          --username {{ pbs_username }} \
+          --password {{ pbs_password }} \
+          --datastore {{ pbs_datastore }} \
+          --port {{ pbs_port }} \
+          {% if pbs_fingerprint is defined %}--fingerprint {{ pbs_fingerprint }}{% endif %}
+      register: pbs_storage_added
+      when: confirm_pbs_config.user_input | lower == 'yes'
+      tags: configure
+
+    - name: "Test PBS storage connection"
+      shell: |
+        pvesm status {{ pbs_storage_id }}
+      register: pbs_storage_test
+      when: 
+        - pbs_storage_added is defined
+        - pbs_storage_added.rc == 0
+      tags: verify
+
+    - name: "Get PBS storage details"
+      shell: |
+        pvesm list {{ pbs_storage_id }} 2>/dev/null || echo "No backups found (normal for new setup)"
+      register: pbs_storage_list
+      when: 
+        - pbs_storage_test is defined
+        - pbs_storage_test.rc == 0
+      tags: verify
+
+    # === OPTIONAL BACKUP JOB CREATION ===
+    - name: "Create initial backup job"
+      shell: |
+        vzdump --storage {{ pbs_storage_id }} \
+          --mode snapshot \
+          --compress lz4 \
+          --notes-template "Initial automated backup via Ansible" \
+          --all 1
+      register: initial_backup
+      when: 
+        - confirm_pbs_config.user_input | lower == 'yes'
+        - create_backup_job | bool
+        - pbs_storage_test is defined
+        - pbs_storage_test.rc == 0
+      ignore_errors: true
+      tags: backup_job
+
+    # === LOGGING ===
+    - name: "Create PBS connection log"
+      copy:
+        content: |
+          Proxmox Backup Server Connection configured via Ansible
+          Date: {{ ansible_date_time.iso8601 }}
+          
+          Configuration:
+          - PBS Server: {{ pbs_server }}:{{ pbs_port }}
+          - Username: {{ pbs_username }}
+          - Datastore: {{ pbs_datastore }}
+          - Storage ID: {{ pbs_storage_id }}
+          - Connection test: {{ 'SUCCESS' if pbs_storage_test is defined and pbs_storage_test.rc == 0 else 'FAILED' }}
+          
+          Storage Test Results:
+          {{ pbs_storage_test.stdout if pbs_storage_test is defined else 'Not tested' }}
+          
+          {% if create_backup_job and initial_backup is defined %}
+          Initial Backup:
+          Status: {{ 'SUCCESS' if initial_backup.rc == 0 else 'FAILED' }}
+          {% endif %}
+        dest: /var/log/pve-pbs-connection.log
+        mode: '0644'
+      when: confirm_pbs_config.user_input | lower == 'yes'
+      tags: logging
+
+    - name: "Display PBS connection results"
+      debug:
+        msg:
+          - "=== PBS CONNECTION RESULTS ==="
+          - "Storage configuration: {{ 'SUCCESS' if pbs_storage_added is defined and pbs_storage_added.rc == 0 else 'FAILED/SKIPPED' }}"
+          - "Connection test: {{ 'SUCCESS' if pbs_storage_test is defined and pbs_storage_test.rc == 0 else 'FAILED/SKIPPED' }}"
+          - "Storage ID: {{ pbs_storage_id }}"
+          - "{% if create_backup_job and initial_backup is defined %}Initial backup: {{ 'SUCCESS' if initial_backup.rc == 0 else 'FAILED' }}{% endif %}"
+      tags: always
+
+  post_tasks:
+    - name: "Provide next steps"
+      debug:
+        msg:
+          - "=== NEXT STEPS ==="
+          - "1. Verify storage in Proxmox web UI: Datacenter → Storage → {{ pbs_storage_id }}"
+          - "2. Test backup manually: vzdump VMID --storage {{ pbs_storage_id }}"
+          - "3. Configure backup schedules for VMs and LXCs"
+          - "4. Set up backup retention policies on PBS"
+          - "5. Monitor backup jobs in PBS web UI at https://{{ pbs_server }}:{{ pbs_port }}"
+      when: 
+        - confirm_pbs_config.user_input | lower == 'yes'
+        - pbs_storage_test is defined
+        - pbs_storage_test.rc == 0
+      tags: always
+
+    - name: "Backup job scheduling recommendations"
+      debug:
+        msg:
+          - "=== BACKUP SCHEDULING RECOMMENDATIONS ==="
+          - "Configure backup jobs for your VMs and containers:"
+          - ""
+          - "Via Web UI:"
+          - "  Datacenter → Backup → Add → Select VMs → Storage: {{ pbs_storage_id }}"
+          - ""
+          - "Via Command Line:"
+          - "  vzdump VMID --storage {{ pbs_storage_id }} --mode snapshot --compress lz4"
+          - ""
+          - "Scheduled Backups (crontab):"
+          - "  0 2 * * * vzdump --all 1 --storage {{ pbs_storage_id }} --mode snapshot"
+      when: 
+        - confirm_pbs_config.user_input | lower == 'yes'
+        - pbs_storage_test is defined
+        - pbs_storage_test.rc == 0
+      tags: always

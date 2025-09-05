@@ -1,0 +1,399 @@
+---
+# COMMON PACKAGES INSTALLATION PLAYBOOK
+#
+# Purpose: Install essential packages across different Linux distributions
+# This ensures all your servers have the same basic toolset
+#
+# What this playbook installs:
+# - System utilities (htop, tree, curl, wget, vim, etc.)
+# - Development tools (git, build essentials)
+# - Network tools (net-tools, traceroute, etc.)
+# - Monitoring tools (iotop, nethogs, etc.)
+# - Security tools (fail2ban, ufw/firewalld)
+#
+# Usage Examples:
+#   Install on all servers:     ansible-playbook playbooks/02-package-management/install-common-packages.yml
+#   Install only basics:        ansible-playbook playbooks/02-package-management/install-common-packages.yml --tags essential
+#   Install dev tools only:     ansible-playbook playbooks/02-package-management/install-common-packages.yml --tags development
+#   Skip security tools:       ansible-playbook playbooks/02-package-management/install-common-packages.yml --skip-tags security
+#   Dry run:                   ansible-playbook playbooks/02-package-management/install-common-packages.yml --check
+
+- name: "Install Common Packages (Multi-Distribution)"
+  hosts: all
+  gather_facts: true
+  become: true  # Need sudo for package installation
+  
+  vars:
+    # Control what gets installed
+    install_essential: true      # Basic system utilities
+    install_development: true    # Development tools
+    install_network: true       # Network diagnostic tools
+    install_monitoring: true    # System monitoring tools
+    install_security: true      # Basic security tools
+    
+    # Package lists by category and distribution
+    essential_packages:
+      debian:
+        - curl
+        - wget
+        - vim
+        - htop
+        - tree
+        - unzip
+        - rsync
+        - screen
+        - tmux
+        - less
+        - sudo
+        - cron
+      redhat:
+        - curl
+        - wget
+        - vim
+        - htop
+        - tree
+        - unzip
+        - rsync
+        - screen
+        - tmux
+        - less
+        - sudo
+        - cronie
+        
+    development_packages:
+      debian:
+        - git
+        - build-essential
+        - python3-pip
+        - python3-dev
+        - software-properties-common
+        - apt-transport-https
+        - ca-certificates
+        - gnupg
+        - lsb-release
+      redhat:
+        - git
+        - '@Development Tools'  # Group install for build essentials
+        - python3-pip
+        - python3-devel
+        - epel-release  # Extra packages for Enterprise Linux
+        
+    network_packages:
+      debian:
+        - net-tools
+        - iproute2
+        - dnsutils
+        - traceroute
+        - tcpdump
+        - nmap
+        - netcat-openbsd
+        - iptables
+      redhat:
+        - net-tools
+        - iproute
+        - bind-utils  # dig, nslookup
+        - traceroute
+        - tcpdump
+        - nmap
+        - nc  # netcat
+        - iptables
+        
+    monitoring_packages:
+      debian:
+        - iotop
+        - nethogs
+        - ncdu
+        - sysstat
+        - lsof
+        - strace
+      redhat:
+        - iotop
+        - nethogs
+        - ncdu
+        - sysstat
+        - lsof
+        - strace
+        
+    security_packages:
+      debian:
+        - fail2ban
+        - ufw
+        - rkhunter
+        - lynis
+      redhat:
+        - fail2ban
+        - firewalld
+        - rkhunter
+        - lynis
+        
+  pre_tasks:
+    # === PRE-INSTALLATION CHECKS ===
+    - name: "Update package cache"
+      package:
+        update_cache: true
+      when: ansible_os_family in ["Debian", "RedHat"]
+      tags: always
+      
+    - name: "Check available disk space"
+      shell: df -h / | awk 'NR==2{print $4}' | sed 's/[^0-9]*//g'
+      register: available_space
+      changed_when: false
+      
+    - name: "Ensure sufficient disk space for package installation"
+      fail:
+        msg: "Insufficient disk space. Available: {{ available_space.stdout }}GB. Need at least 2GB."
+      when: available_space.stdout | int < 2
+
+  tasks:
+    # === ESSENTIAL PACKAGES ===
+    - name: "Install essential packages (Debian/Ubuntu)"
+      apt:
+        name: "{{ essential_packages.debian }}"
+        state: present
+        update_cache: false  # Already updated in pre_tasks
+      when: 
+        - ansible_os_family == "Debian"
+        - install_essential | default(true)
+      tags: 
+        - essential
+        - packages
+
+    - name: "Install essential packages (RedHat family)"
+      yum:
+        name: "{{ essential_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int <= 7
+        - install_essential | default(true)
+      tags: 
+        - essential
+        - packages
+
+    - name: "Install essential packages (Fedora/RHEL 8+)"
+      dnf:
+        name: "{{ essential_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - (ansible_distribution_major_version | int >= 8 or ansible_distribution == "Fedora")
+        - install_essential | default(true)
+      tags: 
+        - essential
+        - packages
+
+    # === DEVELOPMENT PACKAGES ===
+    - name: "Install development packages (Debian/Ubuntu)"
+      apt:
+        name: "{{ development_packages.debian }}"
+        state: present
+      when: 
+        - ansible_os_family == "Debian"
+        - install_development | default(true)
+      tags: 
+        - development
+        - packages
+
+    - name: "Install development packages (RedHat family)"
+      yum:
+        name: "{{ development_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int <= 7
+        - install_development | default(true)
+      tags: 
+        - development
+        - packages
+
+    - name: "Install development packages (Fedora/RHEL 8+)"
+      dnf:
+        name: "{{ development_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - (ansible_distribution_major_version | int >= 8 or ansible_distribution == "Fedora")
+        - install_development | default(true)
+      tags: 
+        - development
+        - packages
+
+    # === NETWORK TOOLS ===
+    - name: "Install network tools (Debian/Ubuntu)"
+      apt:
+        name: "{{ network_packages.debian }}"
+        state: present
+      when: 
+        - ansible_os_family == "Debian"
+        - install_network | default(true)
+      tags: 
+        - network
+        - packages
+
+    - name: "Install network tools (RedHat family)"
+      yum:
+        name: "{{ network_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int <= 7
+        - install_network | default(true)
+      tags: 
+        - network
+        - packages
+
+    - name: "Install network tools (Fedora/RHEL 8+)"
+      dnf:
+        name: "{{ network_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - (ansible_distribution_major_version | int >= 8 or ansible_distribution == "Fedora")
+        - install_network | default(true)
+      tags: 
+        - network
+        - packages
+
+    # === MONITORING TOOLS ===
+    - name: "Install monitoring tools (Debian/Ubuntu)"
+      apt:
+        name: "{{ monitoring_packages.debian }}"
+        state: present
+      when: 
+        - ansible_os_family == "Debian"
+        - install_monitoring | default(true)
+      tags: 
+        - monitoring
+        - packages
+
+    - name: "Install monitoring tools (RedHat family)"
+      yum:
+        name: "{{ monitoring_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int <= 7
+        - install_monitoring | default(true)
+      tags: 
+        - monitoring
+        - packages
+
+    - name: "Install monitoring tools (Fedora/RHEL 8+)"
+      dnf:
+        name: "{{ monitoring_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - (ansible_distribution_major_version | int >= 8 or ansible_distribution == "Fedora")
+        - install_monitoring | default(true)
+      tags: 
+        - monitoring
+        - packages
+
+    # === SECURITY TOOLS ===
+    - name: "Install security tools (Debian/Ubuntu)"
+      apt:
+        name: "{{ security_packages.debian }}"
+        state: present
+      when: 
+        - ansible_os_family == "Debian"
+        - install_security | default(true)
+      tags: 
+        - security
+        - packages
+
+    - name: "Install security tools (RedHat family)"
+      yum:
+        name: "{{ security_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int <= 7
+        - install_security | default(true)
+      tags: 
+        - security
+        - packages
+
+    - name: "Install security tools (Fedora/RHEL 8+)"
+      dnf:
+        name: "{{ security_packages.redhat }}"
+        state: present
+      when: 
+        - ansible_os_family == "RedHat"
+        - (ansible_distribution_major_version | int >= 8 or ansible_distribution == "Fedora")
+        - install_security | default(true)
+      tags: 
+        - security
+        - packages
+
+    # === CUSTOM PACKAGES (from inventory variables) ===
+    - name: "Install additional packages from inventory (if defined)"
+      package:
+        name: "{{ additional_packages }}"
+        state: present
+      when: additional_packages is defined
+      tags: 
+        - custom
+        - packages
+
+  # === POST-INSTALLATION TASKS ===
+  post_tasks:
+    - name: "Verify essential commands are available"
+      command: "{{ item }}"
+      register: command_check
+      failed_when: command_check.rc != 0
+      changed_when: false
+      loop:
+        - "htop --version"
+        - "git --version"  
+        - "curl --version"
+        - "vim --version"
+      tags: verify
+
+    - name: "Configure vim as default editor"
+      alternatives:
+        name: editor
+        path: /usr/bin/vim
+      when: ansible_os_family == "Debian"
+      tags: configuration
+
+    - name: "Start and enable essential services"
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - "{{ 'cron' if ansible_os_family == 'Debian' else 'crond' }}"
+        - ssh
+        - "{{ 'fail2ban' if install_security else omit }}"
+      failed_when: false  # Don't fail if service doesn't exist
+      tags: services
+
+    - name: "Display installation summary"
+      debug:
+        msg:
+          - "=== PACKAGE INSTALLATION SUMMARY ==="
+          - "Server: {{ ansible_hostname }}"
+          - "Distribution: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Package Manager: {{ ansible_pkg_mgr }}"
+          - ""
+          - "Installed package categories:"
+          - "  ✅ Essential utilities: {{ install_essential | default(true) }}"
+          - "  ✅ Development tools: {{ install_development | default(true) }}"
+          - "  ✅ Network tools: {{ install_network | default(true) }}"
+          - "  ✅ Monitoring tools: {{ install_monitoring | default(true) }}"
+          - "  ✅ Security tools: {{ install_security | default(true) }}"
+          - ""
+          - "📋 Useful commands now available:"
+          - "  • htop - interactive process viewer"
+          - "  • tree - directory structure viewer"
+          - "  • git - version control"
+          - "  • curl/wget - download tools"
+          - "  • tcpdump/nmap - network diagnostics"
+          - "  • iotop/nethogs - I/O monitoring"
+          - ""
+          - "🔧 Next steps:"
+          - "  1. Configure security tools: ../05-security/"
+          - "  2. Install Docker: ../03-docker/"
+          - "  3. Set up users: ../04-user-management/"
+      tags: always

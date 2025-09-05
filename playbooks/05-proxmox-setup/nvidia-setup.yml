@@ -1,0 +1,362 @@
+---
+# PROXMOX NVIDIA GPU SETUP FOR LXC CONTAINERS
+# 
+# Purpose: Detect NVIDIA GPUs, install drivers, and configure for LXC access
+# - Detects NVIDIA GPU presence
+# - Installs NVIDIA drivers and container runtime
+# - Configures GPU access for LXC containers
+# - Creates test LXC to verify GPU passthrough works
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/nvidia-setup.yml -l proxmox
+
+- name: "Proxmox NVIDIA GPU Setup for LXC"
+  hosts: proxmox
+  become: true
+  gather_facts: true
+  
+  vars:
+    # Test LXC specifications
+    test_lxc_id: "999"
+    test_lxc_hostname: "gpu-test"
+    test_lxc_template: "ubuntu-22.04-standard_22.04-1_amd64.tar.zst"
+    test_lxc_cores: 2
+    test_lxc_memory: 4096
+    test_lxc_disk: "32G"
+    test_lxc_storage: "local-lvm"
+    
+    # Whether to create and test LXC (can be disabled for driver-only setup)
+    create_test_lxc: true
+    
+  tasks:
+    - name: "Verify we're running on Proxmox VE"
+      stat:
+        path: /etc/pve
+      register: pve_check
+      failed_when: not pve_check.stat.exists
+      tags: always
+
+    # === NVIDIA GPU DETECTION ===
+    - name: "Detect NVIDIA GPUs"
+      shell: |
+        lspci | grep -i nvidia || true
+      register: nvidia_detection
+      tags: always
+
+    - name: "Get detailed NVIDIA GPU information"
+      shell: |
+        lspci -v | grep -A 10 -i nvidia || true
+      register: nvidia_details
+      when: nvidia_detection.stdout | length > 0
+      tags: always
+
+    - name: "Check if NVIDIA drivers are already installed"
+      shell: |
+        nvidia-smi --version 2>/dev/null || echo "not installed"
+      register: nvidia_driver_check
+      tags: always
+
+    - name: "Display NVIDIA GPU detection results"
+      debug:
+        msg: 
+          - "=== NVIDIA GPU DETECTION ==="
+          - "NVIDIA GPUs found: {{ 'YES' if nvidia_detection.stdout | length > 0 else 'NO' }}"
+          - "GPU details: {{ nvidia_detection.stdout_lines if nvidia_detection.stdout | length > 0 else ['No NVIDIA GPUs detected'] }}"
+          - "NVIDIA drivers installed: {{ 'YES' if 'NVIDIA-SMI' in nvidia_driver_check.stdout else 'NO' }}"
+      tags: always
+
+    - name: "Skip NVIDIA setup if no GPUs found"
+      debug:
+        msg:
+          - "=== NVIDIA GPU SETUP SKIPPED ==="
+          - "No NVIDIA GPUs were detected on this system."
+          - "This is normal if you don't have NVIDIA hardware."
+          - "Skipping all NVIDIA-related configuration."
+      when: nvidia_detection.stdout | length == 0
+      tags: always
+
+    - name: "End playbook if no NVIDIA GPUs"
+      meta: end_play
+      when: nvidia_detection.stdout | length == 0
+
+    # === DRIVER INSTALLATION ===
+    - name: "Confirm NVIDIA driver installation"
+      pause:
+        prompt: |
+          
+          Found NVIDIA GPU(s):
+          {{ nvidia_detection.stdout_lines | join('\n') }}
+          
+          This will install and configure:
+          - NVIDIA proprietary drivers
+          - NVIDIA Container Runtime for LXC access
+          - GPU device passthrough configuration
+          {% if create_test_lxc %}
+          - Test LXC container (ID: {{ test_lxc_id }}) to verify GPU access
+          {% endif %}
+          
+          {% if 'NVIDIA-SMI' in nvidia_driver_check.stdout %}
+          Note: NVIDIA drivers appear to already be installed.
+          {% endif %}
+          
+          Continue? (yes/no)
+      register: confirm_nvidia_setup
+      tags: always
+
+    - name: "Update package cache"
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when: confirm_nvidia_setup.user_input | lower == 'yes'
+      tags: install
+
+    - name: "Install required packages for NVIDIA setup"
+      apt:
+        name:
+          - build-essential
+          - dkms
+          - linux-headers-{{ ansible_kernel }}
+          - wget
+          - curl
+          - gnupg
+        state: present
+      when: confirm_nvidia_setup.user_input | lower == 'yes'
+      tags: install
+
+    - name: "Add NVIDIA package repository"
+      shell: |
+        wget -qO - https://nvidia.github.io/nvidia-docker/gpgkey | apt-key add -
+        distribution=$(. /etc/os-release;echo $ID$VERSION_ID)
+        curl -s -L https://nvidia.github.io/nvidia-docker/$distribution/nvidia-docker.list | tee /etc/apt/sources.list.d/nvidia-docker.list
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - "'nvidia-docker' not in ansible_facts.packages"
+      register: nvidia_repo_added
+      tags: install
+
+    - name: "Update package cache after adding NVIDIA repo"
+      apt:
+        update_cache: true
+      when: nvidia_repo_added is defined and nvidia_repo_added.changed
+      tags: install
+
+    - name: "Install NVIDIA drivers"
+      apt:
+        name:
+          - nvidia-driver-535  # Stable LTS driver
+          - nvidia-utils-535
+        state: present
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - "'NVIDIA-SMI' not in nvidia_driver_check.stdout"
+      register: nvidia_drivers_installed
+      tags: install
+
+    - name: "Install NVIDIA Container Runtime"
+      apt:
+        name:
+          - nvidia-container-runtime
+          - nvidia-docker2
+        state: present
+      when: confirm_nvidia_setup.user_input | lower == 'yes'
+      register: nvidia_container_runtime
+      tags: install
+
+    # === LXC CONFIGURATION ===
+    - name: "Configure LXC for NVIDIA GPU access"
+      blockinfile:
+        path: /etc/lxc/lxc.conf
+        create: true
+        marker: "# {mark} ANSIBLE MANAGED - NVIDIA GPU CONFIGURATION"
+        block: |
+          # NVIDIA GPU device nodes
+          lxc.cgroup2.devices.allow = c 195:* rwm
+          lxc.cgroup2.devices.allow = c 243:* rwm
+          lxc.mount.entry = /dev/nvidia0 dev/nvidia0 none bind,optional,create=file
+          lxc.mount.entry = /dev/nvidiactl dev/nvidiactl none bind,optional,create=file
+          lxc.mount.entry = /dev/nvidia-modeset dev/nvidia-modeset none bind,optional,create=file
+          lxc.mount.entry = /dev/nvidia-uvm dev/nvidia-uvm none bind,optional,create=file
+          lxc.mount.entry = /dev/nvidia-uvm-tools dev/nvidia-uvm-tools none bind,optional,create=file
+      when: confirm_nvidia_setup.user_input | lower == 'yes'
+      tags: configure
+
+    - name: "Create NVIDIA device nodes if they don't exist"
+      shell: |
+        nvidia-modprobe -c0 -u || true
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - nvidia_drivers_installed is defined
+      tags: configure
+
+    - name: "Verify NVIDIA drivers are working"
+      shell: |
+        nvidia-smi
+      register: nvidia_smi_test
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - (nvidia_drivers_installed is defined) or ('NVIDIA-SMI' in nvidia_driver_check.stdout)
+      ignore_errors: true
+      tags: verify
+
+    # === TEST LXC CREATION ===
+    - name: "Check if test LXC already exists"
+      shell: |
+        pct list | grep {{ test_lxc_id }} || true
+      register: existing_test_lxc
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - create_test_lxc | bool
+      tags: test_lxc
+
+    - name: "Remove existing test LXC if present"
+      shell: |
+        pct stop {{ test_lxc_id }} || true
+        pct destroy {{ test_lxc_id }} || true
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - create_test_lxc | bool
+        - existing_test_lxc.stdout | length > 0
+      tags: test_lxc
+
+    - name: "Download Ubuntu LXC template if not present"
+      shell: |
+        pveam update
+        pveam download local {{ test_lxc_template }} || true
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - create_test_lxc | bool
+      tags: test_lxc
+
+    - name: "Create test LXC container"
+      shell: |
+        pct create {{ test_lxc_id }} local:vztmpl/{{ test_lxc_template }} \
+          --hostname {{ test_lxc_hostname }} \
+          --cores {{ test_lxc_cores }} \
+          --memory {{ test_lxc_memory }} \
+          --rootfs {{ test_lxc_storage }}:{{ test_lxc_disk }} \
+          --unprivileged 0 \
+          --features nesting=1 \
+          --net0 name=eth0,bridge=vmbr0,firewall=1,ip=dhcp \
+          --onboot 0 \
+          --startup order=99
+      register: test_lxc_created
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - create_test_lxc | bool
+        - nvidia_smi_test is defined and nvidia_smi_test.rc == 0
+      tags: test_lxc
+
+    - name: "Configure test LXC for GPU access"
+      blockinfile:
+        path: "/etc/pve/lxc/{{ test_lxc_id }}.conf"
+        marker: "# {mark} ANSIBLE MANAGED - GPU CONFIGURATION"
+        block: |
+          # NVIDIA GPU device access
+          lxc.cgroup2.devices.allow: c 195:* rwm
+          lxc.cgroup2.devices.allow: c 243:* rwm
+          lxc.mount.entry: /dev/nvidia0 dev/nvidia0 none bind,optional,create=file
+          lxc.mount.entry: /dev/nvidiactl dev/nvidiactl none bind,optional,create=file
+          lxc.mount.entry: /dev/nvidia-modeset dev/nvidia-modeset none bind,optional,create=file
+          lxc.mount.entry: /dev/nvidia-uvm dev/nvidia-uvm none bind,optional,create=file
+          lxc.mount.entry: /dev/nvidia-uvm-tools dev/nvidia-uvm-tools none bind,optional,create=file
+      when: 
+        - test_lxc_created is defined
+        - test_lxc_created.rc == 0
+      tags: test_lxc
+
+    - name: "Start test LXC container"
+      shell: |
+        pct start {{ test_lxc_id }}
+      when: 
+        - test_lxc_created is defined
+        - test_lxc_created.rc == 0
+      tags: test_lxc
+
+    - name: "Wait for test LXC to be ready"
+      wait_for:
+        timeout: 60
+      when: 
+        - test_lxc_created is defined
+        - test_lxc_created.rc == 0
+      tags: test_lxc
+
+    - name: "Install NVIDIA drivers in test LXC"
+      shell: |
+        pct exec {{ test_lxc_id }} -- bash -c "
+          apt update &&
+          apt install -y nvidia-utils-535 &&
+          nvidia-smi
+        "
+      register: test_lxc_nvidia_install
+      when: 
+        - test_lxc_created is defined
+        - test_lxc_created.rc == 0
+      ignore_errors: true
+      tags: test_lxc
+
+    # === LOGGING AND RESULTS ===
+    - name: "Create NVIDIA setup log"
+      copy:
+        content: |
+          Proxmox VE NVIDIA GPU Setup via Ansible
+          Date: {{ ansible_date_time.iso8601 }}
+          
+          GPU Detection:
+          {{ nvidia_detection.stdout }}
+          
+          Installation Results:
+          - NVIDIA drivers: {{ 'INSTALLED' if nvidia_drivers_installed is defined or 'NVIDIA-SMI' in nvidia_driver_check.stdout else 'SKIPPED' }}
+          - Container runtime: {{ 'INSTALLED' if nvidia_container_runtime is defined and nvidia_container_runtime.changed else 'SKIPPED' }}
+          - LXC configuration: {{ 'CONFIGURED' if confirm_nvidia_setup.user_input | lower == 'yes' else 'SKIPPED' }}
+          
+          {% if create_test_lxc %}
+          Test LXC Results:
+          - Container created: {{ 'YES (ID: ' + test_lxc_id + ')' if test_lxc_created is defined and test_lxc_created.rc == 0 else 'NO' }}
+          - GPU access test: {{ 'SUCCESS' if test_lxc_nvidia_install is defined and test_lxc_nvidia_install.rc == 0 else 'FAILED' }}
+          {% endif %}
+          
+          NVIDIA-SMI Output:
+          {{ nvidia_smi_test.stdout if nvidia_smi_test is defined else 'Not available' }}
+        dest: /var/log/pve-nvidia-setup.log
+        mode: '0644'
+      when: confirm_nvidia_setup.user_input | lower == 'yes'
+      tags: logging
+
+    - name: "Display NVIDIA setup results"
+      debug:
+        msg:
+          - "=== NVIDIA GPU SETUP RESULTS ==="
+          - "GPUs detected: {{ nvidia_detection.stdout_lines | length }} GPU(s)"
+          - "Driver installation: {{ 'SUCCESS' if nvidia_smi_test is defined and nvidia_smi_test.rc == 0 else 'FAILED/SKIPPED' }}"
+          - "LXC configuration: {{ 'COMPLETED' if confirm_nvidia_setup.user_input | lower == 'yes' else 'SKIPPED' }}"
+          - "{% if create_test_lxc and test_lxc_created is defined and test_lxc_created.rc == 0 %}Test LXC created: {{ test_lxc_hostname }} (ID: {{ test_lxc_id }}){% endif %}"
+          - "{% if test_lxc_nvidia_install is defined %}GPU access in LXC: {{ 'WORKING' if test_lxc_nvidia_install.rc == 0 else 'FAILED' }}{% endif %}"
+      tags: always
+
+    - name: "Provide next steps"
+      debug:
+        msg:
+          - "=== NEXT STEPS ==="
+          - "1. Verify GPU access: nvidia-smi"
+          - "{% if create_test_lxc and test_lxc_created is defined and test_lxc_created.rc == 0 %}2. Test LXC console: pct enter {{ test_lxc_id }}{% endif %}"
+          - "{% if create_test_lxc and test_lxc_created is defined and test_lxc_created.rc == 0 %}3. Test GPU in LXC: pct exec {{ test_lxc_id }} -- nvidia-smi{% endif %}"
+          - "{% if create_test_lxc and test_lxc_created is defined and test_lxc_created.rc == 0 %}4. Clean up test LXC when done: pct destroy {{ test_lxc_id }}{% endif %}"
+          - "5. Create production LXCs using the same GPU configuration pattern"
+      when: 
+        - confirm_nvidia_setup.user_input | lower == 'yes'
+        - nvidia_smi_test is defined and nvidia_smi_test.rc == 0
+      tags: always
+
+  post_tasks:
+    - name: "Warning about test LXC cleanup"
+      debug:
+        msg:
+          - "=== IMPORTANT CLEANUP REMINDER ==="
+          - "Test LXC '{{ test_lxc_hostname }}' (ID: {{ test_lxc_id }}) was created for testing."
+          - "Remember to clean it up when you're done:"
+          - "  pct stop {{ test_lxc_id }}"
+          - "  pct destroy {{ test_lxc_id }}"
+      when: 
+        - create_test_lxc | bool
+        - test_lxc_created is defined 
+        - test_lxc_created.rc == 0
+      tags: always

@@ -1,0 +1,129 @@
+---
+# DOCKER COMPOSE STANDALONE INSTALLATION
+#
+# Purpose: Install or update Docker Compose (standalone version)
+# Use this if you need a specific Docker Compose version or if the plugin version doesn't work
+#
+# Usage Examples:
+#   Install latest:           ansible-playbook playbooks/03-docker/docker-compose-install.yml
+#   Install specific version: ansible-playbook playbooks/03-docker/docker-compose-install.yml -e docker_compose_version=2.24.0
+#   Update existing:          ansible-playbook playbooks/03-docker/docker-compose-install.yml -e force_update=true
+
+- name: "Install Docker Compose (Standalone)"
+  hosts: all
+  gather_facts: true
+  become: true
+  
+  vars:
+    docker_compose_version: "{{ docker_compose_version | default('2.24.0') }}"
+    docker_compose_path: "/usr/local/bin/docker-compose"
+    force_update: "{{ force_update | default(false) }}"
+    
+  pre_tasks:
+    # === PREREQUISITE CHECKS ===
+    - name: "Check if Docker is installed"
+      command: docker --version
+      register: docker_check
+      changed_when: false
+      failed_when: docker_check.rc != 0
+
+    - name: "Check current Docker Compose version"
+      command: "{{ docker_compose_path }} --version"
+      register: current_compose_version
+      changed_when: false
+      failed_when: false
+
+    - name: "Display current Docker Compose version (if installed)"
+      debug:
+        msg: "Current Docker Compose: {{ current_compose_version.stdout }}"
+      when: current_compose_version.rc == 0
+
+  tasks:
+    # === DOWNLOAD AND INSTALL ===
+    - name: "Download Docker Compose"
+      get_url:
+        url: "https://github.com/docker/compose/releases/download/v{{ docker_compose_version }}/docker-compose-linux-{{ ansible_architecture }}"
+        dest: "{{ docker_compose_path }}"
+        mode: '0755'
+        backup: true
+        force: "{{ force_update }}"
+      register: compose_download
+      tags: 
+        - download
+        - compose
+
+    - name: "Create docker-compose symlink in /usr/bin"
+      file:
+        src: "{{ docker_compose_path }}"
+        dest: /usr/bin/docker-compose
+        state: link
+        force: true
+      tags: 
+        - symlink
+        - compose
+
+    # === VERIFICATION ===
+    - name: "Verify Docker Compose installation"
+      command: docker-compose --version
+      register: compose_version_check
+      changed_when: false
+      tags: 
+        - verify
+        - compose
+
+    - name: "Test Docker Compose with simple configuration"
+      copy:
+        content: |
+          version: '3.8'
+          services:
+            test:
+              image: hello-world
+        dest: /tmp/docker-compose-test.yml
+        mode: '0644'
+      tags: 
+        - test
+        - compose
+
+    - name: "Run Docker Compose test"
+      shell: |
+        cd /tmp
+        docker-compose -f docker-compose-test.yml config
+      register: compose_test
+      changed_when: false
+      tags: 
+        - test
+        - compose
+
+    - name: "Clean up test file"
+      file:
+        path: /tmp/docker-compose-test.yml
+        state: absent
+      tags: 
+        - cleanup
+        - test
+
+  post_tasks:
+    - name: "Display installation summary"
+      debug:
+        msg:
+          - "=== DOCKER COMPOSE INSTALLATION SUMMARY ==="
+          - "Server: {{ ansible_hostname }}"
+          - "Docker Compose Version: {{ compose_version_check.stdout }}"
+          - "Installation Path: {{ docker_compose_path }}"
+          - "Symlink Created: /usr/bin/docker-compose"
+          - ""
+          - "✅ Docker Compose is installed and working"
+          - "🧪 Configuration test: {{ 'PASSED' if compose_test.rc == 0 else 'FAILED' }}"
+          - ""
+          - "📋 Next steps:"
+          - "  1. Create your first docker-compose.yml file"
+          - "  2. Test with: docker-compose --version"
+          - "  3. Deploy services: docker-compose up -d"
+          - ""
+          - "🔧 Useful commands:"
+          - "  • docker-compose up -d - start services in background"
+          - "  • docker-compose down - stop and remove containers"
+          - "  • docker-compose ps - list compose services"
+          - "  • docker-compose logs -f - follow logs"
+          - "  • docker-compose pull - update images"
+      tags: always

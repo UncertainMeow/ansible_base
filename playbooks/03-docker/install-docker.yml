@@ -1,0 +1,397 @@
+---
+# DOCKER INSTALLATION PLAYBOOK
+#
+# Purpose: Install Docker CE and Docker Compose on multiple Linux distributions
+# This replaces manual Docker installation scripts and ensures consistent setup
+#
+# What this playbook does:
+# - Installs Docker CE from official Docker repositories
+# - Installs Docker Compose
+# - Configures Docker daemon with best practices
+# - Adds specified users to docker group
+# - Creates Docker directories and networks
+# - Starts and enables Docker service
+#
+# Usage Examples:
+#   Install on all docker hosts:    ansible-playbook playbooks/03-docker/install-docker.yml -l docker_hosts
+#   Install on specific server:     ansible-playbook playbooks/03-docker/install-docker.yml -l docker01
+#   Install without Compose:        ansible-playbook playbooks/03-docker/install-docker.yml --skip-tags compose
+#   Dry run:                       ansible-playbook playbooks/03-docker/install-docker.yml --check
+
+- name: "Install Docker CE and Docker Compose"
+  hosts: all
+  gather_facts: true
+  become: true
+  
+  vars:
+    # Docker version settings
+    docker_version: "latest"  # Use "20.10.21" for specific version
+    docker_compose_version: "{{ docker_compose_version | default('2.24.0') }}"
+    
+    # Users to add to docker group (from inventory)
+    docker_users: "{{ docker_users | default([admin_user.name]) }}"
+    
+    # Docker daemon configuration
+    docker_daemon_config:
+      log-driver: "json-file"
+      log-opts:
+        max-size: "100m"
+        max-file: "3"
+      storage-driver: "overlay2"
+      live-restore: true
+      userland-proxy: false
+      experimental: false
+      # Uncomment for custom data directory
+      # data-root: "/opt/docker"
+    
+    # Docker networks to create
+    docker_networks:
+      - name: "homelab"
+        driver: "bridge"
+        ipam_config:
+          - subnet: "172.20.0.0/16"
+            gateway: "172.20.0.1"
+      - name: "proxy"
+        driver: "bridge"
+        external: false
+    
+    # Directories to create
+    docker_directories:
+      - "/opt/docker-data"
+      - "/opt/docker-compose"
+      - "/opt/docker-data/portainer"
+      - "/opt/docker-data/traefik"
+
+  pre_tasks:
+    # === PRE-INSTALLATION CHECKS ===
+    - name: "Check if Docker is already installed"
+      command: docker --version
+      register: docker_installed
+      changed_when: false
+      failed_when: false
+      
+    - name: "Display current Docker version (if installed)"
+      debug:
+        msg: "Docker is already installed: {{ docker_installed.stdout }}"
+      when: docker_installed.rc == 0
+
+    - name: "Check available disk space"
+      shell: df -h / | awk 'NR==2{print $4}' | sed 's/[^0-9]*//g'
+      register: available_space
+      changed_when: false
+      
+    - name: "Ensure sufficient disk space for Docker installation"
+      fail:
+        msg: "Insufficient disk space. Available: {{ available_space.stdout }}GB. Need at least 5GB."
+      when: available_space.stdout | int < 5
+
+  tasks:
+    # === REMOVE OLD DOCKER INSTALLATIONS ===
+    - name: "Remove old Docker packages (Debian/Ubuntu)"
+      apt:
+        name:
+          - docker
+          - docker-engine  
+          - docker.io
+          - containerd
+          - runc
+        state: absent
+      when: 
+        - ansible_os_family == "Debian"
+        - docker_installed.rc != 0
+      tags: 
+        - cleanup
+        - docker
+        
+    - name: "Remove old Docker packages (RedHat family)"
+      package:
+        name:
+          - docker
+          - docker-client
+          - docker-client-latest
+          - docker-common
+          - docker-latest
+          - docker-latest-logrotate
+          - docker-logrotate
+          - docker-engine
+        state: absent
+      when: 
+        - ansible_os_family == "RedHat"
+        - docker_installed.rc != 0
+      tags: 
+        - cleanup
+        - docker
+
+    # === INSTALL PREREQUISITES ===
+    - name: "Install Docker prerequisites (Debian/Ubuntu)"
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+      tags: 
+        - prerequisites
+        - docker
+
+    - name: "Install Docker prerequisites (RedHat family)"
+      package:
+        name:
+          - yum-utils
+          - device-mapper-persistent-data
+          - lvm2
+        state: present
+      when: ansible_os_family == "RedHat"
+      tags: 
+        - prerequisites
+        - docker
+
+    # === ADD DOCKER REPOSITORY (DEBIAN/UBUNTU) ===
+    - name: "Add Docker GPG key (Debian/Ubuntu)"
+      apt_key:
+        url: "https://download.docker.com/linux/{{ ansible_distribution | lower }}/gpg"
+        state: present
+      when: ansible_os_family == "Debian"
+      tags: 
+        - repository
+        - docker
+
+    - name: "Add Docker repository (Debian/Ubuntu)"
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable"
+        state: present
+      when: ansible_os_family == "Debian"
+      tags: 
+        - repository
+        - docker
+
+    # === ADD DOCKER REPOSITORY (REDHAT FAMILY) ===
+    - name: "Add Docker repository (CentOS/RHEL)"
+      yum_repository:
+        name: docker-ce
+        description: Docker CE Stable
+        baseurl: "https://download.docker.com/linux/centos/{{ ansible_distribution_major_version }}/$basearch/stable"
+        gpgcheck: true
+        gpgkey: "https://download.docker.com/linux/centos/gpg"
+        enabled: true
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution in ["CentOS", "RedHat"]
+      tags: 
+        - repository
+        - docker
+
+    - name: "Add Docker repository (Fedora)"
+      yum_repository:
+        name: docker-ce
+        description: Docker CE Stable
+        baseurl: "https://download.docker.com/linux/fedora/$releasever/$basearch/stable"
+        gpgcheck: true
+        gpgkey: "https://download.docker.com/linux/fedora/gpg"
+        enabled: true
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution == "Fedora"
+      tags: 
+        - repository
+        - docker
+
+    # === INSTALL DOCKER ENGINE ===
+    - name: "Install Docker CE (Debian/Ubuntu)"
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+      notify: Start and enable Docker
+      tags: 
+        - install
+        - docker
+
+    - name: "Install Docker CE (RedHat family)"
+      package:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+      when: ansible_os_family == "RedHat"
+      notify: Start and enable Docker
+      tags: 
+        - install
+        - docker
+
+    # === CONFIGURE DOCKER DAEMON ===
+    - name: "Create Docker daemon configuration directory"
+      file:
+        path: /etc/docker
+        state: directory
+        mode: '0755'
+      tags: 
+        - configuration
+        - docker
+
+    - name: "Configure Docker daemon"
+      copy:
+        content: "{{ docker_daemon_config | to_nice_json }}"
+        dest: /etc/docker/daemon.json
+        backup: true
+        mode: '0644'
+      notify: Restart Docker
+      tags: 
+        - configuration
+        - docker
+
+    # === USER MANAGEMENT ===
+    - name: "Ensure docker group exists"
+      group:
+        name: docker
+        state: present
+      tags: 
+        - users
+        - docker
+
+    - name: "Add users to docker group"
+      user:
+        name: "{{ item }}"
+        groups: docker
+        append: true
+      loop: "{{ docker_users }}"
+      when: docker_users is defined
+      tags: 
+        - users
+        - docker
+
+    # === CREATE DOCKER DIRECTORIES ===
+    - name: "Create Docker data directories"
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+        owner: "{{ admin_user.name | default('root') }}"
+        group: "{{ admin_user.name | default('root') }}"
+      loop: "{{ docker_directories }}"
+      tags: 
+        - directories
+        - docker
+
+    # === INSTALL DOCKER COMPOSE (STANDALONE) ===
+    - name: "Install Docker Compose (standalone)"
+      get_url:
+        url: "https://github.com/docker/compose/releases/download/v{{ docker_compose_version }}/docker-compose-linux-{{ ansible_architecture }}"
+        dest: /usr/local/bin/docker-compose
+        mode: '0755'
+      when: docker_compose_version is defined
+      tags: 
+        - compose
+        - docker
+
+    - name: "Create docker-compose symlink"
+      file:
+        src: /usr/local/bin/docker-compose
+        dest: /usr/bin/docker-compose
+        state: link
+      when: docker_compose_version is defined
+      tags: 
+        - compose
+        - docker
+
+    # === VERIFY INSTALLATION ===
+    - name: "Verify Docker installation"
+      command: docker --version
+      register: docker_version_check
+      changed_when: false
+      tags: 
+        - verify
+        - docker
+
+    - name: "Verify Docker Compose installation"
+      command: docker-compose --version
+      register: docker_compose_version_check
+      changed_when: false
+      when: docker_compose_version is defined
+      tags: 
+        - verify
+        - compose
+
+  # === POST-INSTALLATION TASKS ===
+  post_tasks:
+    - name: "Ensure Docker service is running"
+      systemd:
+        name: docker
+        state: started
+        enabled: true
+      tags: always
+
+    - name: "Create custom Docker networks"
+      docker_network:
+        name: "{{ item.name }}"
+        driver: "{{ item.driver | default('bridge') }}"
+        ipam_config: "{{ item.ipam_config | default(omit) }}"
+      loop: "{{ docker_networks }}"
+      when: docker_networks is defined
+      tags: 
+        - networks
+        - docker
+
+    - name: "Run hello-world test"
+      docker_container:
+        name: hello-world-test
+        image: hello-world
+        state: started
+        auto_remove: true
+      register: hello_world_test
+      tags: 
+        - test
+        - docker
+
+    - name: "Display installation summary"
+      debug:
+        msg:
+          - "=== DOCKER INSTALLATION SUMMARY ==="
+          - "Server: {{ ansible_hostname }}"
+          - "Docker Version: {{ docker_version_check.stdout }}"
+          - "Docker Compose Version: {{ docker_compose_version_check.stdout if docker_compose_version_check is defined else 'Not installed' }}"
+          - "Users in docker group: {{ docker_users | join(', ') if docker_users is defined else 'None' }}"
+          - "Data directory: {{ docker_directories[0] if docker_directories is defined else '/var/lib/docker' }}"
+          - ""
+          - "✅ Docker is installed and running"
+          - "🐳 Hello-world test: {{ 'PASSED' if hello_world_test is succeeded else 'FAILED' }}"
+          - ""
+          - "📋 Next steps:"
+          - "  1. Log out and back in for group changes to take effect"
+          - "  2. Test: docker run hello-world"
+          - "  3. Deploy containers: docker-compose up -d"
+          - "  4. Consider installing Portainer for GUI management"
+          - ""
+          - "🔧 Useful commands:"
+          - "  • docker ps - list running containers"
+          - "  • docker images - list downloaded images"
+          - "  • docker network ls - list networks"
+          - "  • docker volume ls - list volumes"
+          - "  • docker system prune - clean up unused resources"
+      tags: always
+
+  # === HANDLERS ===
+  handlers:
+    - name: "Start and enable Docker"
+      systemd:
+        name: docker
+        state: started
+        enabled: true
+        
+    - name: "Restart Docker"
+      systemd:
+        name: docker
+        state: restarted

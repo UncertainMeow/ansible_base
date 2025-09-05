@@ -1,0 +1,275 @@
+---
+# PACKAGE UPDATE PLAYBOOK
+#
+# Purpose: Update system packages across multiple Linux distributions
+# This is your replacement for manual "apt update && apt upgrade" or "yum update"
+#
+# Supported distributions:
+# - Debian/Ubuntu (apt)
+# - CentOS/RHEL (yum)
+# - Fedora (dnf)
+# - Rocky Linux/AlmaLinux (dnf)
+#
+# Usage Examples:
+#   Update all servers:       ansible-playbook playbooks/02-package-management/update-packages.yml
+#   Update only Debian:       ansible-playbook playbooks/02-package-management/update-packages.yml -l debian
+#   Update specific server:   ansible-playbook playbooks/02-package-management/update-packages.yml -l pve01
+#   Dry run (check only):     ansible-playbook playbooks/02-package-management/update-packages.yml --check
+#   Update without reboot:    ansible-playbook playbooks/02-package-management/update-packages.yml -e auto_reboot=false
+
+- name: "Update System Packages (Multi-Distribution)"
+  hosts: all
+  gather_facts: true
+  become: true  # Need sudo for package management
+  
+  vars:
+    # Control playbook behavior
+    update_cache: true          # Refresh package cache before updates
+    upgrade_packages: true      # Actually perform the upgrade
+    auto_reboot: false         # Reboot if kernel updates require it
+    reboot_timeout: 300        # How long to wait for reboot (seconds)
+    
+    # Package update policies by distro
+    debian_upgrade_type: "safe"  # Options: safe, full, dist
+    centos_security_only: false  # Only install security updates
+    
+  pre_tasks:
+    # === PRE-UPDATE CHECKS ===
+    - name: "Check available disk space"
+      shell: df -h / | awk 'NR==2{print $4}' | sed 's/[^0-9]*//g'
+      register: available_space
+      changed_when: false
+      
+    - name: "Ensure sufficient disk space"
+      fail:
+        msg: "Insufficient disk space. Available: {{ available_space.stdout }}GB. Need at least 1GB."
+      when: available_space.stdout | int < 1
+
+    - name: "Check if system is already updating"
+      shell: |
+        if {{ 'pgrep -f "apt|yum|dnf"' if ansible_os_family == "Debian" else 'pgrep -f "yum|dnf"' }}; then
+          echo "UPDATING"
+        else
+          echo "FREE"
+        fi
+      register: update_status
+      changed_when: false
+      
+    - name: "Wait for other package managers to finish"
+      wait_for:
+        path: /var/lib/dpkg/lock-frontend
+        state: absent
+        timeout: 300
+      when: 
+        - ansible_os_family == "Debian"
+        - update_status.stdout == "UPDATING"
+
+  tasks:
+    # === DEBIAN/UBUNTU SYSTEMS ===
+    - name: "Update apt package cache (Debian/Ubuntu)"
+      apt:
+        update_cache: true
+        cache_valid_time: 3600  # Don't update cache if updated within 1 hour
+      when: 
+        - ansible_os_family == "Debian"
+        - update_cache | default(true)
+      register: apt_cache_update
+      tags: 
+        - packages
+        - debian
+        - ubuntu
+
+    - name: "Upgrade packages (Debian/Ubuntu)"
+      apt:
+        upgrade: "{{ debian_upgrade_type | default('safe') }}"
+        autoremove: true
+        autoclean: true
+      when: 
+        - ansible_os_family == "Debian"
+        - upgrade_packages | default(true)
+      register: apt_upgrade_result
+      notify: 
+        - Check if reboot required (Debian)
+        - Reboot server if needed
+      tags: 
+        - packages
+        - debian
+        - ubuntu
+
+    - name: "Show Debian/Ubuntu update summary"
+      debug:
+        msg:
+          - "=== DEBIAN/UBUNTU UPDATE SUMMARY ==="
+          - "Packages upgraded: {{ apt_upgrade_result.stdout_lines | length if apt_upgrade_result.stdout_lines is defined else 0 }}"
+          - "Upgrade type: {{ debian_upgrade_type | default('safe') }}"
+          - "Autoremove performed: {{ apt_upgrade_result.changed | default(false) }}"
+      when: 
+        - ansible_os_family == "Debian"
+        - apt_upgrade_result is defined
+      tags: 
+        - packages
+        - debian
+        - ubuntu
+
+    # === CENTOS/RHEL SYSTEMS ===
+    - name: "Update yum package cache (CentOS/RHEL 7)"
+      yum:
+        update_cache: true
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int <= 7
+        - update_cache | default(true)
+      tags: 
+        - packages
+        - centos
+        - rhel
+
+    - name: "Upgrade packages with yum (CentOS/RHEL 7)"
+      yum:
+        name: "*"
+        state: latest
+        update_only: true
+        security: "{{ centos_security_only | default(false) }}"
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int <= 7
+        - upgrade_packages | default(true)
+      register: yum_upgrade_result
+      notify: 
+        - Check if reboot required (RedHat)
+        - Reboot server if needed
+      tags: 
+        - packages
+        - centos
+        - rhel
+
+    # === FEDORA/RHEL 8+/ROCKY/ALMA SYSTEMS ===
+    - name: "Update dnf package cache (Fedora/RHEL 8+)"
+      dnf:
+        update_cache: true
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int >= 8 or ansible_distribution == "Fedora"
+        - update_cache | default(true)
+      tags: 
+        - packages
+        - fedora
+        - rhel
+        - rocky
+        - alma
+
+    - name: "Upgrade packages with dnf (Fedora/RHEL 8+)"
+      dnf:
+        name: "*"
+        state: latest
+        update_only: true
+      when: 
+        - ansible_os_family == "RedHat"
+        - ansible_distribution_major_version | int >= 8 or ansible_distribution == "Fedora"
+        - upgrade_packages | default(true)
+      register: dnf_upgrade_result
+      notify: 
+        - Check if reboot required (RedHat)
+        - Reboot server if needed
+      tags: 
+        - packages
+        - fedora
+        - rhel
+        - rocky
+        - alma
+
+    - name: "Show RedHat family update summary"
+      debug:
+        msg:
+          - "=== REDHAT FAMILY UPDATE SUMMARY ==="
+          - "Package manager: {{ 'yum' if ansible_distribution_major_version | int <= 7 else 'dnf' }}"
+          - "Security only: {{ centos_security_only | default(false) }}"
+          - "Updates available: {{ (yum_upgrade_result.results | length) if yum_upgrade_result.results is defined else (dnf_upgrade_result.results | length) if dnf_upgrade_result.results is defined else 0 }}"
+      when: 
+        - ansible_os_family == "RedHat"
+        - (yum_upgrade_result is defined or dnf_upgrade_result is defined)
+      tags: 
+        - packages
+        - centos
+        - rhel
+        - fedora
+        - rocky
+        - alma
+
+    # === UNSUPPORTED DISTRIBUTIONS ===
+    - name: "Warn about unsupported distributions"
+      debug:
+        msg:
+          - "⚠️  WARNING: {{ ansible_distribution }} is not explicitly supported by this playbook"
+          - "Supported distributions: Debian, Ubuntu, CentOS, RHEL, Fedora, Rocky Linux, AlmaLinux"
+          - "Please add support for {{ ansible_distribution }} or run updates manually"
+      when: 
+        - ansible_os_family not in ["Debian", "RedHat"]
+      tags: always
+
+  # === POST-UPDATE TASKS ===
+  post_tasks:
+    - name: "Check for services that need restart"
+      shell: |
+        if command -v checkrestart >/dev/null 2>&1; then
+          checkrestart
+        elif [ -f /var/run/reboot-required ]; then
+          echo "REBOOT_REQUIRED"
+        else
+          echo "NO_RESTART_NEEDED"
+        fi
+      register: restart_check
+      changed_when: false
+      failed_when: false
+      tags: always
+
+    - name: "Display post-update information"
+      debug:
+        msg:
+          - "=== POST-UPDATE SUMMARY ==="
+          - "Server: {{ ansible_hostname }}"
+          - "Distribution: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Update completed: {{ ansible_date_time.iso8601 }}"
+          - "Restart status: {{ restart_check.stdout | default('Unknown') }}"
+          - "Auto-reboot enabled: {{ auto_reboot | default(false) }}"
+          - ""
+          - "📋 Next steps:"
+          - "  1. Check running services: systemctl status"
+          - "  2. Verify critical applications are working"
+          - "  3. Schedule reboot if kernel was updated"
+          - "  4. Consider running security playbooks next"
+      tags: always
+
+  # === HANDLERS ===
+  handlers:
+    - name: "Check if reboot required (Debian)"
+      stat:
+        path: /var/run/reboot-required
+      register: reboot_required_debian
+      listen: "Check if reboot required (Debian)"
+
+    - name: "Check if reboot required (RedHat)"
+      shell: |
+        if dnf needs-restarting -r >/dev/null 2>&1; then
+          echo "REBOOT_REQUIRED"
+        elif needs-restarting -r >/dev/null 2>&1; then
+          echo "REBOOT_REQUIRED"
+        else
+          echo "NO_REBOOT_NEEDED"
+        fi
+      register: reboot_required_redhat
+      changed_when: false
+      failed_when: false
+      listen: "Check if reboot required (RedHat)"
+
+    - name: "Reboot server if needed"
+      reboot:
+        msg: "Rebooting after package updates"
+        connect_timeout: 5
+        reboot_timeout: "{{ reboot_timeout | default(300) }}"
+        pre_reboot_delay: 10
+        post_reboot_delay: 30
+      when: 
+        - auto_reboot | default(false)
+        - (reboot_required_debian.stat.exists | default(false)) or (reboot_required_redhat.stdout | default('') == 'REBOOT_REQUIRED')
+      listen: "Reboot server if needed"

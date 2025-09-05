@@ -1,0 +1,326 @@
+---
+# SUDO CONFIGURATION PLAYBOOK
+#
+# Purpose: Manage sudo access and configuration across your homelab
+# This ensures consistent sudo policies and security settings
+#
+# What this playbook does:
+# - Configures sudo timeout and security settings
+# - Manages user sudo privileges
+# - Sets up sudo logging and monitoring
+# - Configures secure defaults
+#
+# Usage Examples:
+#   Configure sudo for all users:    ansible-playbook playbooks/04-user-management/sudo-setup.yml
+#   Grant sudo to specific user:     ansible-playbook playbooks/04-user-management/sudo-setup.yml -e "grant_sudo_users=['developer']"
+#   Remove sudo from user:           ansible-playbook playbooks/04-user-management/sudo-setup.yml -e "revoke_sudo_users=['olduser']"
+#   Require passwords for sudo:      ansible-playbook playbooks/04-user-management/sudo-setup.yml -e require_sudo_password=true
+
+- name: "Configure Sudo Access and Security"
+  hosts: all
+  gather_facts: true
+  become: true
+  
+  vars:
+    # Sudo security settings
+    sudo_timeout: 15                    # Minutes before sudo times out
+    require_sudo_password: false        # Set to true for password-required sudo
+    log_sudo_commands: true            # Log all sudo commands
+    
+    # Password policy for sudo
+    sudo_password_attempts: 3          # Max password attempts
+    sudo_password_timeout: 5           # Password prompt timeout (minutes)
+    
+    # Users to grant sudo access (in addition to existing)
+    grant_sudo_users: "{{ grant_sudo_users | default([]) }}"
+    
+    # Users to revoke sudo access from
+    revoke_sudo_users: "{{ revoke_sudo_users | default([]) }}"
+    
+    # Sudo security options
+    secure_path: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    
+    # Sudo environment preservation
+    env_keep_vars:
+      - "COLORS"
+      - "DISPLAY" 
+      - "HOSTNAME"
+      - "HISTSIZE"
+      - "INPUTRC"
+      - "KDEDIR"
+      - "LS_COLORS"
+      - "MAIL"
+      - "PS1"
+      - "PS2"
+      - "QTDIR"
+      - "USERNAME"
+      - "LANG"
+      - "LC_ADDRESS"
+      - "LC_CTYPE"
+      - "LC_COLLATE"
+      - "LC_IDENTIFICATION"
+      - "LC_MEASUREMENT"
+      - "LC_MESSAGES"
+      - "LC_MONETARY"
+      - "LC_NAME"
+      - "LC_NUMERIC"
+      - "LC_PAPER"
+      - "LC_TELEPHONE"
+      - "LC_TIME"
+      - "LC_ALL"
+      - "LANGUAGE"
+      - "LINGUAS"
+      - "_XKB_CHARSET"
+      - "XAUTHORITY"
+
+  pre_tasks:
+    # === BACKUP AND VALIDATION ===
+    - name: "Backup current sudoers file"
+      copy:
+        src: /etc/sudoers
+        dest: "/etc/sudoers.backup.{{ ansible_date_time.epoch }}"
+        remote_src: true
+        mode: '0440'
+      tags: 
+        - backup
+        - sudo
+
+    - name: "Check sudoers syntax before modifications"
+      command: visudo -c
+      register: sudoers_check
+      changed_when: false
+      failed_when: sudoers_check.rc != 0
+
+  tasks:
+    # === MAIN SUDO CONFIGURATION ===
+    - name: "Configure main sudo settings"
+      lineinfile:
+        path: /etc/sudoers
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        validate: 'visudo -cf %s'
+        backup: true
+      loop:
+        - regexp: '^Defaults\s+timestamp_timeout'
+          line: "Defaults timestamp_timeout={{ sudo_timeout }}"
+        - regexp: '^Defaults\s+passwd_tries'
+          line: "Defaults passwd_tries={{ sudo_password_attempts }}"  
+        - regexp: '^Defaults\s+passwd_timeout'
+          line: "Defaults passwd_timeout={{ sudo_password_timeout }}"
+        - regexp: '^Defaults\s+secure_path'
+          line: "Defaults secure_path=\"{{ secure_path }}\""
+        - regexp: '^Defaults\s+logfile'
+          line: "Defaults logfile=/var/log/sudo.log"
+        - regexp: '^Defaults\s+log_input'
+          line: "Defaults log_input{{ ', log_output' if log_sudo_commands else '' }}"
+      tags: 
+        - configuration
+        - sudo
+
+    - name: "Configure environment variable preservation"
+      lineinfile:
+        path: /etc/sudoers
+        regexp: '^Defaults\s+env_keep\s*='
+        line: "Defaults env_keep = \"{{ env_keep_vars | join(' ') }}\""
+        validate: 'visudo -cf %s'
+        backup: true
+      tags: 
+        - configuration
+        - environment
+
+    - name: "Ensure sudo group exists"
+      group:
+        name: sudo
+        state: present
+      tags: 
+        - groups
+        - sudo
+
+    - name: "Configure sudo group access"
+      lineinfile:
+        path: /etc/sudoers
+        regexp: '^%sudo'
+        line: "%sudo ALL=(ALL:ALL) {{ 'ALL' if require_sudo_password else 'NOPASSWD: ALL' }}"
+        validate: 'visudo -cf %s'
+        backup: true
+      tags: 
+        - groups
+        - sudo
+
+    # === USER-SPECIFIC SUDO MANAGEMENT ===
+    - name: "Grant sudo access to specified users"
+      user:
+        name: "{{ item }}"
+        groups: sudo
+        append: true
+      loop: "{{ grant_sudo_users }}"
+      when: grant_sudo_users | length > 0
+      register: sudo_granted
+      tags: 
+        - users
+        - grant
+
+    - name: "Create individual sudo files for granted users"
+      lineinfile:
+        path: "/etc/sudoers.d/{{ item }}"
+        line: "{{ item }} ALL=(ALL:ALL) {{ 'ALL' if require_sudo_password else 'NOPASSWD: ALL' }}"
+        create: true
+        validate: 'visudo -cf %s'
+        mode: '0440'
+      loop: "{{ grant_sudo_users }}"
+      when: grant_sudo_users | length > 0
+      tags: 
+        - users
+        - grant
+
+    - name: "Revoke sudo access from specified users"
+      user:
+        name: "{{ item }}"
+        groups: sudo
+        append: false
+      loop: "{{ revoke_sudo_users }}"
+      when: revoke_sudo_users | length > 0
+      register: sudo_revoked
+      tags: 
+        - users
+        - revoke
+
+    - name: "Remove individual sudo files for revoked users"
+      file:
+        path: "/etc/sudoers.d/{{ item }}"
+        state: absent
+      loop: "{{ revoke_sudo_users }}"
+      when: revoke_sudo_users | length > 0
+      tags: 
+        - users
+        - revoke
+
+    # === SUDO LOGGING SETUP ===
+    - name: "Create sudo log file"
+      file:
+        path: /var/log/sudo.log
+        state: touch
+        owner: root
+        group: root
+        mode: '0640'
+      when: log_sudo_commands
+      tags: 
+        - logging
+        - sudo
+
+    - name: "Configure sudo log rotation"
+      copy:
+        content: |
+          /var/log/sudo.log {
+              weekly
+              missingok
+              rotate 52
+              compress
+              delaycompress
+              notifempty
+              create 640 root root
+              postrotate
+                  /bin/kill -HUP `cat /var/run/rsyslogd.pid 2> /dev/null` 2> /dev/null || true
+              endscript
+          }
+        dest: /etc/logrotate.d/sudo
+        mode: '0644'
+      when: log_sudo_commands
+      tags: 
+        - logging
+        - rotation
+
+    # === SECURITY HARDENING ===
+    - name: "Disable root login if admin user exists"
+      lineinfile:
+        path: /etc/sudoers
+        regexp: '^root\s'
+        line: "# root ALL=(ALL:ALL) ALL  # Disabled by Ansible - use admin users instead"
+        validate: 'visudo -cf %s'
+        backup: true
+      when: 
+        - admin_user is defined
+        - admin_user.name is defined
+      tags: 
+        - security
+        - hardening
+
+    - name: "Configure sudo security options"
+      blockinfile:
+        path: /etc/sudoers
+        marker: "# {mark} ANSIBLE MANAGED SECURITY BLOCK"
+        block: |
+          # Security options configured by Ansible
+          Defaults requiretty                    # Require a terminal
+          Defaults !visiblepw                   # Don't show passwords in process lists
+          Defaults always_set_home              # Always set HOME environment variable
+          Defaults match_group_by_gid           # Use GID for group matching
+          Defaults always_query_group_plugin    # Always query group plugin
+          Defaults env_reset                    # Reset environment variables
+          Defaults use_pty                      # Use pseudo-terminal for security
+        validate: 'visudo -cf %s'
+        backup: true
+      tags: 
+        - security
+        - hardening
+
+    # === VERIFICATION ===
+    - name: "Test sudoers file syntax"
+      command: visudo -c
+      register: final_sudoers_check
+      changed_when: false
+      tags: 
+        - verify
+        - sudo
+
+    - name: "Check current sudo users"
+      shell: "getent group sudo | cut -d: -f4"
+      register: current_sudo_users
+      changed_when: false
+      tags: 
+        - verify
+        - users
+
+  post_tasks:
+    - name: "Display sudo configuration summary"
+      debug:
+        msg:
+          - "=== SUDO CONFIGURATION SUMMARY ==="
+          - "Server: {{ ansible_hostname }}"
+          - "Sudo timeout: {{ sudo_timeout }} minutes"
+          - "Password required: {{ require_sudo_password }}"
+          - "Command logging: {{ log_sudo_commands }}"
+          - "Max password attempts: {{ sudo_password_attempts }}"
+          - ""
+          - "Current sudo users: {{ current_sudo_users.stdout.split(',') | reject('equalto', '') | list | join(', ') }}"
+          - "Users granted sudo: {{ grant_sudo_users | join(', ') if grant_sudo_users | length > 0 else 'None' }}"
+          - "Users revoked sudo: {{ revoke_sudo_users | join(', ') if revoke_sudo_users | length > 0 else 'None' }}"
+          - ""
+          - "✅ Sudo configuration completed successfully"
+          - "🔍 Sudoers syntax: {{ 'VALID' if final_sudoers_check.rc == 0 else 'INVALID' }}"
+          - ""
+          - "📋 Security features enabled:"
+          - "  • Command logging to /var/log/sudo.log"
+          - "  • Environment variable reset"
+          - "  • TTY requirement for sudo"
+          - "  • Secure PATH enforcement"
+          - "  • Password visibility disabled"
+          - ""
+          - "🔧 Next steps:"
+          - "  1. Test sudo access: sudo whoami"
+          - "  2. Monitor sudo logs: tail -f /var/log/sudo.log"
+          - "  3. Review user permissions regularly"
+          - "  4. Consider running SSH hardening playbook"
+      tags: always
+
+    - name: "Security reminder"
+      debug:
+        msg:
+          - "🛡️ SECURITY BEST PRACTICES:"
+          - "• Regularly audit sudo access"
+          - "• Monitor sudo log files"
+          - "• Use principle of least privilege"
+          - "• Consider time-limited sudo access"
+          - "• Keep backups of sudoers configuration"
+          - "• Test configuration changes carefully"
+      tags: always

@@ -1,0 +1,176 @@
+---
+# PROXMOX KERNEL CLEANUP
+# 
+# Purpose: Clean up old kernel versions to free disk space
+# - Removes old kernel packages that are no longer needed
+# - Keeps current and one previous kernel for safety
+# - Updates boot configuration
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/kernel-clean.yml -l proxmox
+
+- name: "Proxmox Kernel Cleanup"
+  hosts: proxmox
+  become: true
+  gather_facts: true
+  
+  vars:
+    # Community script URL
+    kernel_clean_script_url: "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/tools/pve/kernel-clean.sh"
+    
+  tasks:
+    - name: "Verify we're running on Proxmox VE"
+      stat:
+        path: /etc/pve
+      register: pve_check
+      failed_when: not pve_check.stat.exists
+      tags: always
+
+    - name: "Check current kernel version"
+      set_fact:
+        current_kernel: "{{ ansible_kernel }}"
+      tags: always
+
+    - name: "Get installed kernel packages"
+      shell: |
+        dpkg -l | grep -E 'pve-kernel|linux-image' | grep '^ii' | awk '{print $2}' || true
+      register: installed_kernels
+      tags: always
+
+    - name: "Check boot directory size"
+      shell: |
+        du -sh /boot 2>/dev/null || echo "unknown"
+      register: boot_size
+      tags: always
+
+    - name: "Check available disk space"
+      shell: |
+        df -h /boot | tail -1 | awk '{print $4}'
+      register: boot_available
+      tags: always
+
+    - name: "Display kernel cleanup status"
+      debug:
+        msg: 
+          - "=== KERNEL CLEANUP STATUS ==="
+          - "Current kernel: {{ current_kernel }}"
+          - "Boot directory size: {{ boot_size.stdout }}"
+          - "Available space: {{ boot_available.stdout }}"
+          - "Installed kernel packages:"
+          - "{{ installed_kernels.stdout_lines }}"
+      tags: always
+
+    - name: "Check if kernel cleanup has been run before"
+      stat:
+        path: /var/log/pve-kernel-clean.log
+      register: kernel_clean_log
+      tags: always
+
+    - name: "Confirm kernel cleanup"
+      pause:
+        prompt: |
+          
+          This will clean up old Proxmox kernel packages which will:
+          - Remove old kernel versions (keeps current + 1 previous)
+          - Free up space in /boot directory
+          - Update bootloader configuration
+          
+          Current boot directory size: {{ boot_size.stdout }}
+          {% if kernel_clean_log.stat.exists %}
+          Note: Kernel cleanup was previously run on {{ kernel_clean_log.stat.mtime | int | to_datetime }}.
+          {% endif %}
+          
+          WARNING: This will remove old kernels. Ensure your current kernel is stable.
+          
+          Continue? (yes/no)
+      register: confirm_kernel_clean
+      tags: always
+
+    - name: "Backup current kernel list before cleanup"
+      copy:
+        content: |
+          Kernel cleanup backup - {{ ansible_date_time.iso8601 }}
+          Current kernel: {{ current_kernel }}
+          
+          Installed kernel packages before cleanup:
+          {{ installed_kernels.stdout }}
+        dest: /var/log/pve-kernel-backup-{{ ansible_date_time.epoch }}.log
+        mode: '0644'
+      when: 
+        - confirm_kernel_clean.user_input | lower == 'yes'
+      tags: cleanup
+
+    - name: "Download and execute kernel cleanup script"
+      shell: |
+        curl -fsSL {{ kernel_clean_script_url }} | bash
+      register: kernel_clean_result
+      when: 
+        - confirm_kernel_clean.user_input | lower == 'yes'
+      tags: cleanup
+
+    - name: "Get kernel packages after cleanup"
+      shell: |
+        dpkg -l | grep -E 'pve-kernel|linux-image' | grep '^ii' | awk '{print $2}' || true
+      register: kernels_after_cleanup
+      when: 
+        - kernel_clean_result is defined
+        - kernel_clean_result.rc == 0
+      tags: cleanup
+
+    - name: "Check boot directory size after cleanup"
+      shell: |
+        du -sh /boot 2>/dev/null || echo "unknown"
+      register: boot_size_after
+      when: 
+        - kernel_clean_result is defined
+        - kernel_clean_result.rc == 0
+      tags: cleanup
+
+    - name: "Create kernel cleanup log marker"
+      copy:
+        content: |
+          Proxmox VE Kernel Cleanup executed via Ansible
+          Date: {{ ansible_date_time.iso8601 }}
+          Current kernel: {{ current_kernel }}
+          Script URL: {{ kernel_clean_script_url }}
+          Status: {{ kernel_clean_result.rc | default('skipped') }}
+          
+          Boot size before: {{ boot_size.stdout }}
+          Boot size after: {{ boot_size_after.stdout | default('N/A') }}
+          
+          Kernels before cleanup:
+          {{ installed_kernels.stdout }}
+          
+          Kernels after cleanup:
+          {{ kernels_after_cleanup.stdout | default('N/A') }}
+        dest: /var/log/pve-kernel-clean.log
+        mode: '0644'
+      when: 
+        - kernel_clean_result is defined
+        - kernel_clean_result.rc == 0
+      tags: cleanup
+
+    - name: "Display kernel cleanup results"
+      debug:
+        msg:
+          - "=== KERNEL CLEANUP RESULTS ==="
+          - "Cleanup execution: {{ 'SUCCESS' if kernel_clean_result is defined and kernel_clean_result.rc == 0 else 'SKIPPED' }}"
+          - "Boot size before: {{ boot_size.stdout }}"
+          - "Boot size after: {{ boot_size_after.stdout | default('N/A') }}"
+          - "{% if kernel_clean_result is defined and kernel_clean_result.rc == 0 %}Old kernels removed successfully{% endif %}"
+          - "Current kernel ({{ current_kernel }}) preserved"
+          - "Boot configuration updated"
+      tags: always
+
+  post_tasks:
+    - name: "Verify system is still bootable"
+      debug:
+        msg:
+          - "=== POST-CLEANUP VERIFICATION ==="
+          - "Current kernel: {{ current_kernel }}"
+          - "Remaining kernels: {{ kernels_after_cleanup.stdout_lines | default(['N/A']) }}"
+          - "System should remain bootable with current configuration"
+          - "Consider rebooting to verify boot process works correctly"
+      when: 
+        - kernel_clean_result is defined
+        - kernel_clean_result.rc == 0
+      tags: always

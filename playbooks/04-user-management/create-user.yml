@@ -1,0 +1,377 @@
+---
+# USER CREATION PLAYBOOK
+#
+# Purpose: Create and manage user accounts across your homelab servers
+# This replaces manual user creation and ensures consistent setup
+#
+# What this playbook does:
+# - Creates user accounts with proper home directories
+# - Sets up SSH key authentication
+# - Configures sudo access
+# - Sets appropriate shell and groups
+# - Handles existing users gracefully
+#
+# Usage Examples:
+#   Create default admin user:     ansible-playbook playbooks/04-user-management/create-user.yml
+#   Create specific user:          ansible-playbook playbooks/04-user-management/create-user.yml -e username=developer
+#   Create without sudo:           ansible-playbook playbooks/04-user-management/create-user.yml -e sudo_access=false
+#   Use specific SSH key:          ansible-playbook playbooks/04-user-management/create-user.yml -e ssh_public_key="ssh-rsa AAAA..."
+#   Dry run:                      ansible-playbook playbooks/04-user-management/create-user.yml --check
+
+- name: "Create and Configure User Account"
+  hosts: all
+  gather_facts: true
+  become: true
+  
+  vars:
+    # User configuration (can be overridden with -e)
+    username: "{{ username | default(admin_user.name | default('homelab')) }}"
+    user_full_name: "{{ user_full_name | default('Homelab Admin') }}"
+    user_shell: "{{ user_shell | default('/bin/bash') }}"
+    
+    # Groups to add user to
+    user_groups: "{{ user_groups | default(['sudo', 'docker', 'users']) }}"
+    
+    # SSH configuration
+    ssh_public_key: "{{ ssh_public_key | default(admin_ssh_key | default(lookup('file', '~/.ssh/id_rsa.pub', errors='ignore'))) }}"
+    
+    # Permissions
+    sudo_access: "{{ sudo_access | default(true) }}"
+    password_sudo: "{{ password_sudo | default(false) }}"
+    
+    # Home directory settings  
+    create_home: true
+    home_mode: "0755"
+    
+    # Shell configuration files to create
+    create_shell_config: true
+    
+  pre_tasks:
+    # === VALIDATION CHECKS ===
+    - name: "Validate required variables"
+      fail:
+        msg: "Username is required. Set with -e username=yourusername"
+      when: username is not defined or username == ""
+      
+    - name: "Check if SSH public key is provided"
+      debug:
+        msg: 
+          - "SSH Key Status: {{ 'Provided' if ssh_public_key else 'Not provided - user will need password authentication' }}"
+          - "Key preview: {{ ssh_public_key[:50] + '...' if ssh_public_key and ssh_public_key|length > 50 else ssh_public_key | default('No key') }}"
+
+    - name: "Check if user already exists"
+      getent:
+        database: passwd
+        key: "{{ username }}"
+      register: existing_user
+      failed_when: false
+
+    - name: "Display existing user information"
+      debug:
+        msg: 
+          - "User '{{ username }}' already exists"
+          - "Home directory: {{ existing_user.ansible_facts.getent_passwd[username][4] if existing_user.ansible_facts.getent_passwd is defined else 'Unknown' }}"
+          - "Shell: {{ existing_user.ansible_facts.getent_passwd[username][5] if existing_user.ansible_facts.getent_passwd is defined else 'Unknown' }}"
+      when: existing_user.ansible_facts.getent_passwd is defined
+
+  tasks:
+    # === GROUP MANAGEMENT ===
+    - name: "Ensure required groups exist"
+      group:
+        name: "{{ item }}"
+        state: present
+      loop: "{{ user_groups }}"
+      when: user_groups is defined
+      tags: 
+        - groups
+        - user
+
+    # === USER CREATION ===
+    - name: "Create user account"
+      user:
+        name: "{{ username }}"
+        comment: "{{ user_full_name }}"
+        shell: "{{ user_shell }}"
+        groups: "{{ user_groups | join(',') if user_groups is defined else omit }}"
+        append: true
+        create_home: "{{ create_home }}"
+        home: "/home/{{ username }}"
+        state: present
+      register: user_creation
+      tags: 
+        - user
+        - creation
+
+    - name: "Set home directory permissions"
+      file:
+        path: "/home/{{ username }}"
+        state: directory
+        owner: "{{ username }}"
+        group: "{{ username }}"
+        mode: "{{ home_mode }}"
+      tags: 
+        - user
+        - permissions
+
+    # === SSH KEY SETUP ===
+    - name: "Create .ssh directory"
+      file:
+        path: "/home/{{ username }}/.ssh"
+        state: directory
+        owner: "{{ username }}"
+        group: "{{ username }}"
+        mode: '0700'
+      when: ssh_public_key is defined and ssh_public_key != ""
+      tags: 
+        - ssh
+        - user
+
+    - name: "Add SSH public key"
+      authorized_key:
+        user: "{{ username }}"
+        key: "{{ ssh_public_key }}"
+        state: present
+        comment: "{{ ansible_date_time.iso8601 }} - Added by Ansible"
+      when: ssh_public_key is defined and ssh_public_key != ""
+      tags: 
+        - ssh
+        - user
+
+    - name: "Configure SSH client settings"
+      copy:
+        content: |
+          # SSH Client Configuration for {{ username }}
+          # Generated by Ansible on {{ ansible_date_time.iso8601 }}
+          
+          Host *
+              ServerAliveInterval 300
+              ServerAliveCountMax 2
+              StrictHostKeyChecking no
+              UserKnownHostsFile /dev/null
+              
+          # Add your custom SSH configurations here
+        dest: "/home/{{ username }}/.ssh/config"
+        owner: "{{ username }}"
+        group: "{{ username }}"
+        mode: '0600'
+        backup: true
+      when: ssh_public_key is defined and ssh_public_key != ""
+      tags: 
+        - ssh
+        - configuration
+
+    # === SUDO CONFIGURATION ===
+    - name: "Configure passwordless sudo"
+      lineinfile:
+        path: /etc/sudoers.d/{{ username }}
+        line: "{{ username }} ALL=(ALL) NOPASSWD:ALL"
+        create: true
+        validate: 'visudo -cf %s'
+        mode: '0440'
+      when: 
+        - sudo_access | default(true)
+        - not password_sudo | default(false)
+      tags: 
+        - sudo
+        - user
+
+    - name: "Configure password-required sudo"
+      lineinfile:
+        path: /etc/sudoers.d/{{ username }}
+        line: "{{ username }} ALL=(ALL:ALL) ALL"
+        create: true
+        validate: 'visudo -cf %s'
+        mode: '0440'
+      when: 
+        - sudo_access | default(true)
+        - password_sudo | default(false)
+      tags: 
+        - sudo
+        - user
+
+    # === SHELL CONFIGURATION ===
+    - name: "Create basic .bashrc"
+      copy:
+        content: |
+          # .bashrc for {{ username }}
+          # Generated by Ansible on {{ ansible_date_time.iso8601 }}
+          
+          # If not running interactively, don't do anything
+          case $- in
+              *i*) ;;
+                *) return;;
+          esac
+          
+          # History settings
+          HISTCONTROL=ignoreboth
+          HISTSIZE=1000
+          HISTFILESIZE=2000
+          
+          # Append to history, don't overwrite
+          shopt -s histappend
+          
+          # Check window size after each command
+          shopt -s checkwinsize
+          
+          # Enable color support
+          if [ -x /usr/bin/dircolors ]; then
+              test -r ~/.dircolors && eval "$(dircolors -b ~/.dircolors)" || eval "$(dircolors -b)"
+              alias ls='ls --color=auto'
+              alias grep='grep --color=auto'
+              alias fgrep='fgrep --color=auto'
+              alias egrep='egrep --color=auto'
+          fi
+          
+          # Some useful aliases
+          alias ll='ls -alF'
+          alias la='ls -A'
+          alias l='ls -CF'
+          alias ..='cd ..'
+          alias ...='cd ../..'
+          alias h='history'
+          alias c='clear'
+          
+          # Docker aliases (if docker group exists)
+          if groups | grep -q docker; then
+              alias dps='docker ps'
+              alias dpa='docker ps -a'
+              alias di='docker images'
+              alias dex='docker exec -it'
+              alias dlogs='docker logs -f'
+              alias dcp='docker-compose'
+              alias dcup='docker-compose up -d'
+              alias dcdown='docker-compose down'
+              alias dcps='docker-compose ps'
+              alias dclogs='docker-compose logs -f'
+          fi
+          
+          # Set a nice prompt
+          PS1='${debian_chroot:+($debian_chroot)}\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
+          
+          # Add user's private bin to PATH if it exists
+          if [ -d "$HOME/.local/bin" ] ; then
+              PATH="$HOME/.local/bin:$PATH"
+          fi
+          
+          # Add user-specific customizations below this line
+          
+        dest: "/home/{{ username }}/.bashrc"
+        owner: "{{ username }}"
+        group: "{{ username }}"
+        mode: '0644'
+        backup: true
+      when: create_shell_config | default(true)
+      tags: 
+        - shell
+        - configuration
+
+    - name: "Create .bash_profile"
+      copy:
+        content: |
+          # .bash_profile for {{ username }}
+          # Generated by Ansible on {{ ansible_date_time.iso8601 }}
+          
+          # Get the aliases and functions
+          if [ -f ~/.bashrc ]; then
+              . ~/.bashrc
+          fi
+          
+          # User specific environment and startup programs
+          
+        dest: "/home/{{ username }}/.bash_profile"
+        owner: "{{ username }}"
+        group: "{{ username }}"
+        mode: '0644'
+        backup: true
+      when: create_shell_config | default(true)
+      tags: 
+        - shell
+        - configuration
+
+    # === USER DIRECTORIES ===
+    - name: "Create useful directories"
+      file:
+        path: "/home/{{ username }}/{{ item }}"
+        state: directory
+        owner: "{{ username }}"
+        group: "{{ username }}"
+        mode: '0755'
+      loop:
+        - "bin"           # Personal scripts
+        - ".local/bin"    # User-local binaries
+        - "tmp"           # Temporary files
+        - "projects"      # Development/project work
+        - "scripts"       # Automation scripts
+        - "docker"        # Docker compose files
+      tags: 
+        - directories
+        - user
+
+    # === VERIFICATION ===
+    - name: "Verify user can authenticate"
+      command: "sudo -u {{ username }} whoami"
+      register: auth_test
+      changed_when: false
+      tags: 
+        - verify
+        - user
+
+    - name: "Check user groups"
+      command: "groups {{ username }}"
+      register: user_groups_check
+      changed_when: false
+      tags: 
+        - verify
+        - groups
+
+    - name: "Test sudo access"
+      command: "sudo -u {{ username }} sudo -n true"
+      register: sudo_test
+      changed_when: false
+      failed_when: false
+      when: sudo_access | default(true)
+      tags: 
+        - verify
+        - sudo
+
+  post_tasks:
+    - name: "Display user creation summary"
+      debug:
+        msg:
+          - "=== USER CREATION SUMMARY ==="
+          - "Server: {{ ansible_hostname }}"
+          - "Username: {{ username }}"
+          - "Full Name: {{ user_full_name }}"
+          - "Home Directory: /home/{{ username }}"
+          - "Shell: {{ user_shell }}"
+          - "Groups: {{ user_groups_check.stdout }}"
+          - "SSH Key: {{ 'Configured' if ssh_public_key else 'Not configured' }}"
+          - "Sudo Access: {{ 'Yes (passwordless)' if sudo_access and not password_sudo else 'Yes (password required)' if sudo_access else 'No' }}"
+          - ""
+          - "✅ User created successfully"
+          - "🔐 Authentication test: {{ 'PASSED' if auth_test.rc == 0 else 'FAILED' }}"
+          - "🛡️  Sudo test: {{ 'PASSED' if sudo_test.rc == 0 else 'FAILED/SKIPPED' if sudo_access else 'DISABLED' }}"
+          - ""
+          - "📋 Next steps:"
+          - "  1. Test SSH login: ssh {{ username }}@{{ ansible_host }}"
+          - "  2. Test sudo access: sudo whoami"
+          - "  3. Customize ~/.bashrc as needed"
+          - "  4. Consider running security hardening playbooks"
+          - ""
+          - "🔧 Useful directories created:"
+          - "  • ~/bin - Personal scripts"
+          - "  • ~/projects - Development work"
+          - "  • ~/docker - Docker compose files"
+          - "  • ~/scripts - Automation scripts"
+      tags: always
+
+    - name: "Security reminder"
+      debug:
+        msg:
+          - "⚠️  SECURITY REMINDER ⚠️"
+          - "• Change default passwords if any were set"
+          - "• Regularly rotate SSH keys" 
+          - "• Review sudo access periodically"
+          - "• Consider running SSH hardening playbook"
+          - "• Monitor user account activity"
+      tags: always

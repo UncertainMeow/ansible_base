@@ -1,0 +1,169 @@
+---
+# Proxmox VE Setup Configuration Template
+# Copy this to inventory/group_vars/proxmox.yml and replace __VARIABLES__ with your values
+# Use: cp configs/templates/proxmox/group_vars_template.yml inventory/group_vars/proxmox.yml
+
+# === NETDATA MONITORING CONFIGURATION ===
+# Required for netdata.yml playbook
+# Get these values from: Netdata Cloud → Space → Manage your Space → Nodes tab
+netdata_claim_token: "__NETDATA_CLAIM_TOKEN__"  # ~200 character string from Netdata Cloud
+netdata_claim_rooms: "__NETDATA_CLAIM_ROOMS__"  # Room ID from Netdata Cloud (e.g., "12345678-abcd-...")
+
+# Optional Netdata customization
+netdata_config:
+  web_mode: "none"          # "none" = cloud only, "normal" = local web interface enabled
+  memory_mode: "dbengine"   # Storage engine for metrics
+  bind_to: "0.0.0.0"       # Interface to bind to
+  port: 19999              # Port for local access (if web_mode is "normal")
+
+# === PROXMOX BACKUP SERVER CONFIGURATION ===
+# Only required if using backup-server-connection.yml playbook
+# Comment out or delete this section if not using PBS
+pbs_server: "__PBS_SERVER_HOSTNAME__"      # Example: "pbs.homelab.local" or "192.168.1.100"
+pbs_port: 8007                             # Standard PBS port (usually 8007)
+pbs_username: "__PBS_USERNAME__"           # Example: "backup@pbs" or "root@pam"
+pbs_password: "__PBS_PASSWORD__"           # PBS user password
+pbs_datastore: "__PBS_DATASTORE_NAME__"    # Example: "backup-storage" or "datastore1"
+pbs_storage_id: "pbs-backup"              # How the storage appears in Proxmox (can customize)
+
+# Optional: SSL certificate fingerprint for PBS (uncomment if using)
+# pbs_fingerprint: "__PBS_SSL_FINGERPRINT__"  # Get from PBS web interface
+
+# === NVIDIA GPU CONFIGURATION ===
+# Controls behavior of nvidia-setup.yml playbook
+nvidia_config:
+  # Test LXC container settings (created to verify GPU access)
+  test_lxc:
+    create: true               # Set false to skip test LXC creation
+    id: "999"                 # Container ID (make sure it doesn't conflict)
+    hostname: "gpu-test"      # Container hostname
+    cores: 2                  # CPU cores
+    memory: 4096              # Memory in MB
+    disk: "32G"               # Disk size
+    storage: "local-lvm"      # Proxmox storage pool name
+    
+  # Driver settings
+  driver_version: "535"       # NVIDIA driver version to install
+  enable_optimizations: true  # Enable NVIDIA-specific KVM optimizations
+  
+  # Container runtime
+  install_docker_runtime: true  # Install nvidia-docker2 for Docker containers
+
+# === SETUP ORCHESTRATION CONTROL ===
+# Controls which stages run in full-proxmox-setup.yml
+proxmox_setup_stages:
+  post_install: true          # Fix repositories and remove nag (recommended: always true)
+  microcode: true             # Install CPU microcode updates (recommended: true)
+  netdata: true               # Install monitoring (requires netdata_* variables above)
+  kernel_clean: false         # Clean up old kernels (optional: saves disk space)
+  iommu_setup: false          # Enable IOMMU/PCI passthrough (set true if you need GPU/device passthrough)
+  nvidia_setup: true          # Configure NVIDIA GPUs (auto-detects, safe to leave true)
+  backup_connection: false    # Connect to PBS (set true if using pbs_* variables above)
+
+# === ADVANCED CONFIGURATION ===
+# Override default behaviors (optional - usually don't need to change)
+advanced_config:
+  # IOMMU/PCI Passthrough settings
+  iommu:
+    enable_nvidia_optimizations: true     # Add NVIDIA-specific KVM options
+    vfio_modules:                         # VFIO modules to load
+      - vfio
+      - vfio_iommu_type1
+      - vfio_pci
+      - vfio_virqfd
+    
+  # Kernel cleanup settings
+  kernel:
+    keep_versions: 2          # Keep current + N previous kernels
+    cleanup_headers: true     # Also clean up kernel headers
+    
+  # Post-install script settings
+  post_install:
+    remove_enterprise_repos: true         # Remove enterprise repositories
+    add_no_subscription_repo: true        # Add no-subscription repository
+    disable_subscription_nag: true        # Remove subscription reminder
+    update_packages: true                 # Update all packages after repo fix
+    
+  # Netdata settings
+  netdata:
+    disable_local_dashboard: true         # Disable local web interface for security
+    enable_cloud_only: true              # Only use Netdata Cloud (more secure)
+    custom_config: {}                    # Additional netdata.conf settings
+    
+  # Backup settings
+  backup:
+    verify_connection: true              # Test PBS connection before configuring
+    create_initial_backup: false        # Create first backup after setup
+    backup_retention_days: 30           # Default retention (configured on PBS side)
+
+# === SECURITY SETTINGS ===
+# Security-related configuration
+security_config:
+  # SSH hardening (if using ssh-hardening playbook)
+  ssh_port: 22                          # SSH port (change if using non-standard)
+  disable_root_password: false          # Whether to disable root password auth
+  
+  # Firewall configuration
+  enable_ufw: false                     # Enable UFW firewall (basic protection)
+  allowed_ssh_networks:                 # Networks allowed to SSH (CIDR format)
+    - "__YOUR_MANAGEMENT_NETWORK__/24"  # Example: "192.168.1.0/24"
+    
+# === ENVIRONMENT-SPECIFIC OVERRIDES ===
+# These variables can be overridden per-host in inventory if needed
+
+# Example host-specific overrides:
+# pve01_specific:
+#   nvidia_config:
+#     test_lxc:
+#       cores: 4        # More CPU for this specific node
+#       memory: 8192    # More RAM for this specific node
+
+# Example group-specific overrides:
+# production_cluster:
+#   proxmox_setup_stages:
+#     kernel_clean: true    # Enable kernel cleanup for production
+#     iommu_setup: true     # Enable IOMMU for production workloads
+
+# === EXAMPLE CONFIGURATIONS BY USE CASE ===
+
+# Uncomment ONE of these example configurations that matches your use case:
+
+# BASIC HOMELAB (monitoring only, no GPU passthrough)
+# proxmox_setup_stages:
+#   post_install: true
+#   microcode: true  
+#   netdata: true
+#   kernel_clean: false
+#   iommu_setup: false
+#   nvidia_setup: false
+#   backup_connection: false
+
+# GPU GAMING/AI WORKSTATION (full GPU passthrough)
+# proxmox_setup_stages:
+#   post_install: true
+#   microcode: true
+#   netdata: true
+#   kernel_clean: true
+#   iommu_setup: true
+#   nvidia_setup: true
+#   backup_connection: true
+
+# PRODUCTION CLUSTER (monitoring, backups, clean kernels)
+# proxmox_setup_stages:
+#   post_install: true
+#   microcode: true
+#   netdata: true
+#   kernel_clean: true
+#   iommu_setup: false
+#   nvidia_setup: false
+#   backup_connection: true
+
+# MINIMAL SETUP (just fix the basics)
+# proxmox_setup_stages:
+#   post_install: true
+#   microcode: true
+#   netdata: false
+#   kernel_clean: false
+#   iommu_setup: false
+#   nvidia_setup: false
+#   backup_connection: false

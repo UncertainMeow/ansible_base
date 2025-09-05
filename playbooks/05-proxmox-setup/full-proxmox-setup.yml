@@ -1,0 +1,203 @@
+---
+# COMPLETE PROXMOX NODE SETUP ORCHESTRATOR
+# 
+# Purpose: Run all Proxmox setup playbooks in the correct order
+# This is the "one-click" setup for a new Proxmox node that runs:
+# 1. Post-install configuration (package sources, updates)
+# 2. Processor microcode updates
+# 3. Netdata monitoring installation
+# 4. Kernel cleanup (optional)
+# 5. IOMMU/PCI passthrough setup (optional)
+# 6. NVIDIA GPU setup (if GPUs detected)
+#
+# Usage: ansible-playbook playbooks/05-proxmox-setup/full-proxmox-setup.yml -l proxmox
+
+- name: "Complete Proxmox Node Setup Orchestrator"
+  hosts: proxmox
+  gather_facts: true
+  become: false  # Individual playbooks handle become as needed
+  
+  vars:
+    # Control which setup stages to run
+    run_post_install: true
+    run_microcode: true
+    run_netdata: true
+    run_kernel_clean: false  # Optional - can free disk space
+    run_iommu_setup: false   # Set to true if you need PCI passthrough
+    run_nvidia_setup: true   # Will auto-detect and skip if no GPUs
+    
+    # Netdata connection variables (required if run_netdata is true)
+    # Set these in your inventory group_vars/proxmox.yml
+    # netdata_claim_token: "YOUR_CLAIM_TOKEN"
+    # netdata_claim_rooms: "YOUR_ROOM_ID"
+    
+  pre_tasks:
+    - name: "Display Proxmox setup plan"
+      debug:
+        msg:
+          - "=== PROXMOX COMPLETE SETUP PLAN ==="
+          - "Target host: {{ inventory_hostname }}"
+          - "Setup stages enabled:"
+          - "  1. Post-install setup: {{ 'YES' if run_post_install else 'NO' }}"
+          - "  2. Microcode updates: {{ 'YES' if run_microcode else 'NO' }}"
+          - "  3. Netdata monitoring: {{ 'YES' if run_netdata else 'NO' }}"
+          - "  4. Kernel cleanup: {{ 'YES' if run_kernel_clean else 'NO' }}"
+          - "  5. IOMMU/PCI passthrough: {{ 'YES' if run_iommu_setup else 'NO' }}"
+          - "  6. NVIDIA GPU setup: {{ 'YES (auto-detect)' if run_nvidia_setup else 'NO' }}"
+          - ""
+          - "Each stage will prompt for confirmation individually."
+      tags: always
+
+    - name: "Verify we're targeting Proxmox hosts"
+      fail:
+        msg: |
+          This playbook should only be run against hosts in the 'proxmox' group.
+          Current host '{{ inventory_hostname }}' is in groups: {{ group_names }}
+          
+          To run against Proxmox hosts: ansible-playbook ... -l proxmox
+      when: "'proxmox' not in group_names"
+      tags: always
+
+    - name: "Confirm full setup execution"
+      pause:
+        prompt: |
+          
+          This will run the complete Proxmox node setup process.
+          
+          WARNING: This process will:
+          - Modify system configuration files
+          - Install packages and drivers
+          - Potentially require multiple reboots
+          - Take significant time to complete
+          
+          Each individual stage will ask for confirmation, but the overall
+          process should be monitored and may require manual intervention.
+          
+          Continue with full Proxmox setup? (yes/no)
+      register: confirm_full_setup
+      tags: always
+
+    - name: "End playbook if not confirmed"
+      meta: end_play
+      when: confirm_full_setup.user_input | lower != 'yes'
+
+  tasks:
+    # === STAGE 1: POST-INSTALL SETUP ===
+    - name: "STAGE 1: Running post-install setup"
+      debug:
+        msg:
+          - "=== STAGE 1/6: POST-INSTALL SETUP ==="
+          - "Configuring package sources and updates..."
+      when: run_post_install | bool
+      tags: post_install
+
+    - name: "Execute post-install playbook"
+      include: post-install.yml
+      when: run_post_install | bool
+      tags: post_install
+
+    # === STAGE 2: MICROCODE UPDATES ===
+    - name: "STAGE 2: Running microcode updates"
+      debug:
+        msg:
+          - "=== STAGE 2/6: MICROCODE UPDATES ==="
+          - "Installing processor microcode..."
+      when: run_microcode | bool
+      tags: microcode
+
+    - name: "Execute microcode playbook"
+      include: microcode.yml
+      when: run_microcode | bool
+      tags: microcode
+
+    # === STAGE 3: NETDATA INSTALLATION ===
+    - name: "STAGE 3: Running Netdata installation"
+      debug:
+        msg:
+          - "=== STAGE 3/6: NETDATA MONITORING ==="
+          - "Installing and configuring Netdata..."
+      when: run_netdata | bool
+      tags: netdata
+
+    - name: "Execute Netdata playbook"
+      include: netdata.yml
+      when: run_netdata | bool
+      tags: netdata
+
+    # === STAGE 4: KERNEL CLEANUP (OPTIONAL) ===
+    - name: "STAGE 4: Running kernel cleanup"
+      debug:
+        msg:
+          - "=== STAGE 4/6: KERNEL CLEANUP ==="
+          - "Cleaning up old kernel versions..."
+      when: run_kernel_clean | bool
+      tags: kernel_clean
+
+    - name: "Execute kernel cleanup playbook"
+      include: kernel-clean.yml
+      when: run_kernel_clean | bool
+      tags: kernel_clean
+
+    # === STAGE 5: IOMMU/PCI PASSTHROUGH (OPTIONAL) ===
+    - name: "STAGE 5: Running IOMMU setup"
+      debug:
+        msg:
+          - "=== STAGE 5/6: IOMMU/PCI PASSTHROUGH ==="
+          - "Configuring IOMMU and PCI passthrough..."
+      when: run_iommu_setup | bool
+      tags: iommu
+
+    - name: "Execute IOMMU passthrough playbook"
+      include: iommu-pci-passthrough.yml
+      when: run_iommu_setup | bool
+      tags: iommu
+
+    # === STAGE 6: NVIDIA GPU SETUP ===
+    - name: "STAGE 6: Running NVIDIA GPU setup"
+      debug:
+        msg:
+          - "=== STAGE 6/6: NVIDIA GPU SETUP ==="
+          - "Detecting and configuring NVIDIA GPUs..."
+      when: run_nvidia_setup | bool
+      tags: nvidia
+
+    - name: "Execute NVIDIA setup playbook"
+      include: nvidia-setup.yml
+      when: run_nvidia_setup | bool
+      tags: nvidia
+
+  post_tasks:
+    - name: "Display setup completion summary"
+      debug:
+        msg:
+          - "=== PROXMOX SETUP COMPLETED ==="
+          - "Host: {{ inventory_hostname }}"
+          - "Completed stages:"
+          - "{% if run_post_install %}  ✅ Post-install configuration{% endif %}"
+          - "{% if run_microcode %}  ✅ Processor microcode{% endif %}"
+          - "{% if run_netdata %}  ✅ Netdata monitoring{% endif %}"
+          - "{% if run_kernel_clean %}  ✅ Kernel cleanup{% endif %}"
+          - "{% if run_iommu_setup %}  ✅ IOMMU/PCI passthrough{% endif %}"
+          - "{% if run_nvidia_setup %}  ✅ NVIDIA GPU setup{% endif %}"
+          - ""
+          - "Your Proxmox node is now configured!"
+          - ""
+          - "Next steps:"
+          - "- Verify all services are working correctly"
+          - "- Check Netdata Cloud for monitoring data"
+          - "- Test GPU access if NVIDIA setup was run"
+          - "- Begin creating VMs and LXCs"
+      tags: always
+
+    - name: "Provide final recommendations"
+      debug:
+        msg:
+          - "=== FINAL RECOMMENDATIONS ==="
+          - "1. Reboot if any stage required it but you postponed"
+          - "2. Test VM/LXC creation to ensure everything works"
+          - "3. Configure backups to your Proxmox Backup Server"
+          - "4. Document any custom configurations for future nodes"
+          - "5. Consider running security hardening playbooks"
+          - ""
+          - "Setup logs are available in /var/log/pve-*.log"
+      tags: always

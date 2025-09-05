@@ -1,0 +1,153 @@
+---
+# Variables specific to hosts that will run Docker
+# These are applied to any host in the 'docker_hosts' group
+
+# === DOCKER CONFIGURATION ===
+# Docker daemon settings
+docker_daemon_options:
+  log-driver: "json-file"
+  log-opts:
+    max-size: "100m"
+    max-file: "3"
+  storage-driver: "overlay2"
+  # Uncomment for custom data directory
+  # data-root: "/opt/docker"
+
+# Docker Compose version to install
+docker_compose_version: "2.24.0"
+docker_compose_install_path: "/usr/local/bin/docker-compose"
+
+# Users who should be added to the docker group
+docker_users:
+  - "{{ admin_user.name }}"
+  # - otheruser
+
+# === DOCKER NETWORKING ===
+# Custom Docker networks to create
+docker_networks:
+  - name: "homelab"
+    driver: "bridge"
+    ipam_config:
+      - subnet: "172.20.0.0/16"
+        gateway: "172.20.0.1"
+  
+  # Reverse proxy network (for Traefik, Nginx Proxy Manager, etc.)
+  - name: "proxy"
+    driver: "bridge"
+    external: false
+
+# === CONTAINER DEFAULTS ===
+# Default restart policy for containers
+default_restart_policy: "unless-stopped"
+
+# Default timezone for containers
+container_timezone: "{{ system_timezone }}"
+
+# === DOCKER VOLUMES & BIND MOUNTS ===
+# Common directories for Docker data
+docker_data_path: "/opt/docker-data"
+docker_compose_path: "/opt/docker-compose"
+
+# Create these directories for container bind mounts
+docker_directories:
+  - path: "{{ docker_data_path }}"
+    owner: "{{ admin_user.name }}"
+    group: "{{ admin_user.name }}"
+    mode: "0755"
+  
+  - path: "{{ docker_compose_path }}"
+    owner: "{{ admin_user.name }}"
+    group: "{{ admin_user.name }}"
+    mode: "0755"
+  
+  - path: "/opt/docker-data/portainer"
+    owner: "{{ admin_user.name }}"
+    group: "{{ admin_user.name }}"
+    mode: "0755"
+  
+  - path: "/opt/docker-data/traefik"
+    owner: "{{ admin_user.name }}"
+    group: "{{ admin_user.name }}"
+    mode: "0755"
+
+# === FIREWALL RULES FOR DOCKER ===
+# Additional UFW rules for Docker hosts
+docker_ufw_rules:
+  # Portainer (if using)
+  - rule: allow
+    port: 9000
+    proto: tcp
+    comment: "Portainer Web UI"
+  
+  # Traefik (if using)
+  - rule: allow
+    port: 80
+    proto: tcp
+    comment: "Traefik HTTP"
+  - rule: allow
+    port: 443
+    proto: tcp
+    comment: "Traefik HTTPS"
+  - rule: allow
+    port: 8080
+    proto: tcp
+    comment: "Traefik Dashboard"
+    # src: 192.168.1.0/24  # Uncomment to restrict to local network
+
+# === MONITORING ===
+# Docker-specific monitoring
+docker_monitoring:
+  # Enable Docker daemon metrics
+  enable_metrics: true
+  metrics_address: "127.0.0.1:9323"
+  
+  # Enable container resource monitoring
+  enable_container_monitoring: true
+
+# === MAINTENANCE ===
+# Docker maintenance settings
+docker_maintenance:
+  # Automatically prune unused images/containers
+  auto_prune: true
+  prune_schedule:
+    minute: "0"
+    hour: "3"
+    day: "*"
+    month: "*"
+    weekday: "0"  # Sunday
+  
+  # What to prune
+  prune_images: true
+  prune_containers: true
+  prune_volumes: false  # Be careful with this one!
+  prune_networks: true
+  
+  # Keep images from last N days
+  prune_until: "168h"  # 7 days
+
+# === SECURITY ===
+# Docker security settings
+docker_security:
+  # Enable Docker Content Trust (image signature verification)
+  enable_content_trust: false
+  
+  # Use rootless Docker (experimental, can break some containers)
+  rootless_mode: false
+  
+  # Restrict Docker daemon socket access
+  daemon_socket_group: "docker"
+
+# === BACKUP CONFIGURATION ===
+# Directories to backup on Docker hosts
+docker_backup_paths:
+  - "{{ docker_data_path }}"
+  - "{{ docker_compose_path }}"
+  - "/var/lib/docker/volumes"  # If you want to backup Docker volumes directly
+
+# === COMMON CONTAINER LABELS ===
+# Standard labels to apply to containers
+default_container_labels:
+  - "traefik.enable=false"  # Disable Traefik by default
+  - "homelab.backup=false"  # Backup flag for backup scripts
+  - "homelab.environment=prod"
+  - "homelab.managed-by=ansible"

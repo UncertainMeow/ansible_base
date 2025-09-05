@@ -1,0 +1,119 @@
+---
+# Variables specific to Debian-based systems (Debian, Ubuntu, etc.)
+# These override or extend the variables in all.yml
+
+# === PACKAGE MANAGEMENT ===
+package_manager: apt
+package_cache_update: true
+package_upgrade: safe  # Options: safe, full, dist
+
+# Debian-specific packages (in addition to essential_packages from all.yml)
+debian_packages:
+  - apt-transport-https
+  - ca-certificates
+  - gnupg
+  - lsb-release
+  - software-properties-common
+  - dirmngr
+  - sudo
+  - systemd
+  - cron
+
+# Development packages (optional, uncomment if needed)
+# dev_packages:
+#   - build-essential
+#   - python3-pip
+#   - python3-dev
+#   - nodejs
+#   - npm
+
+# === SERVICES ===
+# Services that should be running on Debian systems
+required_services:
+  - ssh
+  - cron
+  - systemd-resolved
+
+# Services that should be stopped/disabled
+disabled_services:
+  - bluetooth  # Usually not needed on servers
+  # - cups       # Printing service
+
+# === SECURITY ===
+# Debian-specific security packages
+security_packages:
+  - ufw
+  - fail2ban
+  - unattended-upgrades
+  - apt-listchanges
+
+# Automatic security updates
+unattended_upgrades_config:
+  enable: true
+  auto_reboot: false  # Set to true if you want automatic reboots
+  auto_reboot_time: "06:00"
+  origins:
+    - "${distro_id}:${distro_codename}-security"
+    - "${distro_id}ESMApps:${distro_codename}-apps-security"
+    - "${distro_id}ESM:${distro_codename}-infra-security"
+
+# === REPOSITORIES ===
+# Additional repositories that might be useful
+# Uncomment and modify as needed
+additional_repositories:
+  # Docker official repo
+  - repo: "deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/{{ ansible_distribution|lower }} {{ ansible_distribution_release }} stable"
+    key_url: "https://download.docker.com/linux/{{ ansible_distribution|lower }}/gpg"
+    state: absent  # Set to 'present' when you want to use it
+    
+  # Node.js repo
+  # - repo: "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_18.x {{ ansible_distribution_release }} main"
+  #   key_url: "https://deb.nodesource.com/gpgkey/nodesource.gpg.key"
+  #   state: absent
+
+# === SYSTEM TUNING ===
+# Debian-specific system settings
+system_settings:
+  # Disable IPv6 if not needed (uncomment to enable)
+  # disable_ipv6: true
+  
+  # Swappiness (0-100, lower = less swapping)
+  vm_swappiness: 10
+  
+  # File descriptor limits
+  fs_file_max: 65536
+  
+  # Network settings
+  net_core_rmem_max: 134217728
+  net_core_wmem_max: 134217728
+
+# === LOGGING ===
+# Systemd journal settings
+journal_config:
+  storage: persistent
+  max_use: 500M
+  max_files: 5
+  max_retention_sec: 2592000  # 30 days
+
+# === FIREWALL (UFW) DEFAULTS ===
+# Basic firewall rules for Debian systems
+ufw_rules:
+  - rule: allow
+    port: "{{ ssh_config.port | default(22) }}"
+    proto: tcp
+    comment: "SSH access"
+  
+  # HTTP/HTTPS (uncomment if running web services)
+  # - rule: allow
+  #   port: 80
+  #   proto: tcp
+  #   comment: "HTTP"
+  # - rule: allow
+  #   port: 443
+  #   proto: tcp
+  #   comment: "HTTPS"
+
+# UFW default policies
+ufw_default_incoming: deny
+ufw_default_outgoing: allow
+ufw_default_routed: deny
